@@ -52,10 +52,34 @@ pub struct FetchConfig {
     pub jina_api_key: Option<String>,
 }
 
-/// Hard cap for a single remote source handed to an agent tool. Bounded by
-/// the read tool's URL fetcher; web_fetch itself no longer downloads image
-/// bodies.
+/// Hard cap for a single remote source handed to an agent tool.
+/// Direct HTTP fetches enforce the cap before decoding or parsing text.
 pub(crate) const MAX_REMOTE_SOURCE_BYTES: usize = 20 * 1024 * 1024;
+
+/// Bound the actual decoded HTTP stream, not just Content-Length (which
+/// may be absent, misleading, or removed by automatic decompression).
+/// On failure, discard the partial body instead of parsing or escalating it.
+async fn read_bounded_http_body(
+    mut response: reqwest::Response,
+    limit: usize,
+) -> Result<Vec<u8>, String> {
+    let size_error = || format!("HTTP response body exceeds the {limit}-byte limit");
+    if response.content_length().is_some_and(|len| len > limit as u64) {
+        return Err(size_error());
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| "Failed to read response body".to_string())?
+    {
+        if chunk.len() > limit.saturating_sub(body.len()) {
+            return Err(size_error());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
 
 /// Fetch and parse a web resource using Mozilla's Readability algorithm for HTML.
 /// max_chars: None = no truncation, Some(n) = truncate to n characters
@@ -130,15 +154,10 @@ pub async fn fetch_web_resource(url: &str, max_chars: Option<usize>) -> FetchedW
         return FetchedWebResource::image(url, mime_type);
     }
 
-    let raw = match response.bytes().await {
-        Ok(c) => c,
-        Err(e) => {
-            return FetchedWebResource::error(
-                url,
-                mime_type,
-                format!("Failed to read response body: {}", e),
-                None,
-            );
+    let raw = match read_bounded_http_body(response, MAX_REMOTE_SOURCE_BYTES).await {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            return FetchedWebResource::error(url, mime_type, error, None);
         }
     };
     let body = decode_body_bytes(&raw, &content_type);
@@ -337,15 +356,10 @@ async fn fetch_with_http_only(url: &str, max_chars: Option<usize>) -> FetchedWeb
         return FetchedWebResource::image(url, mime_type);
     }
 
-    let raw = match response.bytes().await {
-        Ok(c) => c,
-        Err(e) => {
-            return FetchedWebResource::error(
-                url,
-                mime_type,
-                format!("Failed to read response body: {}", e),
-                None,
-            );
+    let raw = match read_bounded_http_body(response, MAX_REMOTE_SOURCE_BYTES).await {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            return FetchedWebResource::error(url, mime_type, error, None);
         }
     };
     let body = decode_body_bytes(&raw, &content_type);
@@ -459,15 +473,10 @@ pub async fn fetch_raw_http(url: &str, max_chars: Option<usize>) -> FetchedWebRe
         return FetchedWebResource::image(url, mime_type);
     }
 
-    let raw = match response.bytes().await {
+    let raw = match read_bounded_http_body(response, MAX_REMOTE_SOURCE_BYTES).await {
         Ok(bytes) => bytes,
         Err(error) => {
-            return FetchedWebResource::error(
-                url,
-                mime_type,
-                format!("Failed to read response body: {}", error),
-                None,
-            );
+            return FetchedWebResource::error(url, mime_type, error, None);
         }
     };
     let body = decode_body_bytes(&raw, &content_type);
@@ -698,6 +707,61 @@ pub fn build_llm_content_with_attachments(
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn all_direct_fetch_modes_reject_oversized_declared_body() {
+        let declared_len = MAX_REMOTE_SOURCE_BYTES as u64 + 1;
+        let auto_url = serve_one_response("text/plain", Vec::new(), declared_len).await;
+        let only_url = serve_one_response("text/plain", Vec::new(), declared_len).await;
+        let raw_url = serve_one_response("text/plain", Vec::new(), declared_len).await;
+        let expected = format!(
+            "HTTP response body exceeds the {}-byte limit",
+            MAX_REMOTE_SOURCE_BYTES
+        );
+        let auto = fetch_web_resource(&auto_url, None).await;
+        let only =
+            fetch_web_resource_with_config(&only_url, None, &fetch_only_config()).await;
+        let raw = fetch_raw_http(&raw_url, None).await;
+        for result in [auto, only, raw] {
+            assert_eq!(result.extraction_error.as_deref(), Some(expected.as_str()));
+            assert!(result.content.is_empty());
+            assert!(!result.metadata.escalated);
+        }
+    }
+
+    async fn serve_chunked_body() -> reqwest::Response {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 2048];
+            let _ = socket.read(&mut request).await;
+            let response = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n3\r\nabc\r\n3\r\ndef\r\n0\r\n\r\n";
+            let _ = socket.write_all(response).await;
+        });
+        HTTP_CLIENT
+            .get(format!("http://{address}/resource"))
+            .send()
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn bounded_stream_accepts_exact_limit_without_content_length() {
+        let response = serve_chunked_body().await;
+        assert!(response.content_length().is_none());
+        assert_eq!(read_bounded_http_body(response, 6).await.unwrap(), b"abcdef");
+    }
+
+    #[tokio::test]
+    async fn bounded_stream_rejects_actual_bytes_without_content_length() {
+        let response = serve_chunked_body().await;
+        assert!(response.content_length().is_none());
+        assert_eq!(
+            read_bounded_http_body(response, 5).await.unwrap_err(),
+            "HTTP response body exceeds the 5-byte limit"
+        );
+    }
 
     // ---- one-shot loopback HTTP helpers ----
     //
