@@ -18,6 +18,8 @@ use std::{
 };
 use zeroize::Zeroizing;
 
+mod auxiliary;
+
 const MANIFEST_LIMIT: usize = 4096;
 const MAC_CONTEXT: &str = "Ghost AI recovery streaming manifest authentication v1";
 
@@ -39,6 +41,8 @@ struct Manifest {
     parent: Option<RecoveryAnchor>,
     canonical: StreamObject,
     device_local: StreamObject,
+    #[serde(default)]
+    auxiliary: Option<StreamObject>,
 }
 
 fn validate_manifest(manifest: &Manifest, expected: RecoveryAnchor) -> Result<()> {
@@ -87,6 +91,11 @@ fn manifest_path(root: &Path, digest: [u8; 32]) -> PathBuf {
 pub(super) fn open_regular(path: &Path) -> Result<File> {
     let meta = fs::symlink_metadata(path)?;
     ensure!(meta.is_file() && !meta.file_type().is_symlink(), "Invalid streaming catalog file");
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        ensure!(meta.file_attributes() & 0x400 == 0, "Streaming catalog refuses reparse points");
+    }
     Ok(File::open(path)?)
 }
 
@@ -154,8 +163,18 @@ pub(super) fn publish_object(
 ) -> Result<StreamObject> {
     let source_file = open_regular(source)?;
     let length = source_file.metadata()?.len();
-    ensure!(length >= 100 && length <= max_output, "Invalid SQLite streaming source size");
-    let mut reader = HashReader { inner: source_file, hash: blake3::Hasher::new() };
+    publish_reader(root, key, role, source_file, length, max_output)
+}
+
+fn publish_reader(
+    root: &Path, key: &[u8; 32], role: StreamRole, source: impl Read,
+    length: u64, max_output: u64,
+) -> Result<StreamObject> {
+    ensure!(length <= max_output, "Streaming source exceeds size policy");
+    if matches!(role, StreamRole::Canonical | StreamRole::DeviceLocal) {
+        ensure!(length >= 100, "Invalid SQLite streaming source size");
+    }
+    let mut reader = HashReader { inner: source, hash: blake3::Hasher::new() };
     let pending = root.join(format!(".stream-pending-{}", uuid::Uuid::now_v7()));
     let mut output = create_private_file(&pending)?;
     let temp = TempArtifact(pending);
@@ -209,16 +228,29 @@ fn append_pair(
     root: &Path, key: &[u8; 32], parent: Option<RecoveryAnchor>,
     canonical: &Path, local: &Path, max_each: u64,
 ) -> Result<RecoveryAnchor> {
+    append_pair_with_auxiliary(root, key, parent, canonical, local, max_each, None)
+}
+
+fn append_pair_with_auxiliary(
+    root: &Path, key: &[u8; 32], parent: Option<RecoveryAnchor>,
+    canonical: &Path, local: &Path, max_each: u64, auxiliary: Option<StreamObject>,
+) -> Result<RecoveryAnchor> {
     let sequence = if let Some(head) = parent {
         let previous = read_manifest(root, key, head)?;
         verify_object(root, key, StreamRole::Canonical, &previous.canonical, u64::MAX, io::sink())?;
         verify_object(root, key, StreamRole::DeviceLocal, &previous.device_local, u64::MAX, io::sink())?;
+        if let Some(aux) = &previous.auxiliary {
+            auxiliary::verify(root, key, aux, u64::MAX)?;
+        }
         head.sequence.checked_add(1).context("Streaming sequence exhausted")?
     } else { 1 };
     let canonical = publish_object(root, key, StreamRole::Canonical, canonical, max_each)?;
     let device_local = publish_object(root, key, StreamRole::DeviceLocal, local, max_each)?;
     let created_unix_secs = unix_now()?;
-    publish_manifest(root, key, &Manifest { version: 1, sequence, created_unix_secs: Some(created_unix_secs), parent, canonical, device_local })
+    if let Some(aux) = &auxiliary {
+        auxiliary::verify(root, key, aux, max_each)?;
+    }
+    publish_manifest(root, key, &Manifest { version: 1, sequence, created_unix_secs: Some(created_unix_secs), parent, canonical, device_local, auxiliary })
 }
 
 fn unix_now() -> Result<u64> {
@@ -273,11 +305,10 @@ pub async fn backup_before_startup(lease: &ApplicationWriterLease) -> Result<Opt
     ensure!(authority.pending_restore.is_none() && authority.activation.is_none(),
         "Unresolved recovery operation blocks startup backup");
     super::activation::mark_catalog_required(lease)?;
-    let last = match authority.streaming_anchor {
-        Some(head) => read_manifest(&lock.root, &authority.key, head)?.created_unix_secs,
-        None => None,
-    };
-    if !backup_due(last, unix_now()?)? {
+    let previous = authority.streaming_anchor
+        .map(|head| read_manifest(&lock.root, &authority.key, head)).transpose()?;
+    let due = backup_due(previous.as_ref().and_then(|m| m.created_unix_secs), unix_now()?)?;
+    if !due && previous.as_ref().is_some_and(|m| m.auxiliary.is_some()) {
         return Ok(None);
     }
     let canonical_source = data.join("data.db");
@@ -318,8 +349,10 @@ pub async fn backup_before_startup(lease: &ApplicationWriterLease) -> Result<Opt
     capture_closed_database(&local_source, &local, STARTUP_MAX_IMAGE_BYTES).await?;
     // Deliberately keep both locks across this synchronous publication;
     // cancellation cannot detach an uncoordinated backup worker.
-    let anchor = append_pair(&lock.root, &authority.key, authority.streaming_anchor,
-        &canonical, &local, STARTUP_MAX_IMAGE_BYTES)?;
+    let auxiliary = auxiliary::capture(&lock.root, &authority.key, data,
+        &guard.directory, STARTUP_MAX_IMAGE_BYTES).await?;
+    let anchor = append_pair_with_auxiliary(&lock.root, &authority.key, authority.streaming_anchor,
+        &canonical, &local, STARTUP_MAX_IMAGE_BYTES, Some(auxiliary))?;
     authority.streaming_anchor = Some(anchor);
     save_authority(&entry, &authority)?;
     Ok(Some(anchor))
@@ -374,6 +407,9 @@ pub fn verify_streaming_history(root: &Path, budget: usize, max_each: u64) -> Re
         let manifest = read_manifest(&lock.root, &authority.key, anchor)?;
         verify_object(&lock.root, &authority.key, StreamRole::Canonical, &manifest.canonical, max_each, io::sink())?;
         verify_object(&lock.root, &authority.key, StreamRole::DeviceLocal, &manifest.device_local, max_each, io::sink())?;
+        if let Some(aux) = &manifest.auxiliary {
+            auxiliary::verify(&lock.root, &authority.key, aux, max_each)?;
+        }
         next = manifest.parent;
         count += 1;
     }
@@ -411,6 +447,9 @@ pub async fn stage_latest_streaming_restore(root: &Path, staging_parent: &Path, 
     let authority = load_authority(&lock.entry()?)?.context("Recovery authority unavailable")?;
     let head = authority.streaming_anchor.context("No committed streaming generation")?;
     let manifest = read_manifest(&lock.root, &authority.key, head)?;
+    if let Some(aux) = &manifest.auxiliary {
+        auxiliary::verify(&lock.root, &authority.key, aux, max_each)?;
+    }
     let staged = stage_pair(&lock.root, &authority.key, &manifest, staging_parent, max_each).await?;
     Ok(staged)
 }

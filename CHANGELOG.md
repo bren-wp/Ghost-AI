@@ -10,7 +10,8 @@
 - Add an offline Unix replacement and rollback executor, authenticated completion receipts, and startup reconciliation before database initialization.
 - Add daily-at-startup database backup for explicitly provisioned catalogs; missing required catalogs fail closed.
 - Add a Windows NTFS native replacement candidate and isolated regression coverage. Windows live activation remains disabled pending physical durability and ACL acceptance.
-- This candidate does not yet include continuous online backup, full application file coverage, portable recovery keys or verified Windows power-loss recovery. Release publication remains subject to all mandatory exact-SHA gates.
+- Extend managed startup generations with an encrypted, authenticated inventory of attachments, file history, application-owned skills, skill trash and selected configuration, including a consistent permission-grants SQLite snapshot.
+- This candidate does not yet include continuous online backup, full application file coverage, restoration of auxiliary files, portable recovery keys or verified Windows power-loss recovery. Release publication remains subject to all mandatory exact-SHA gates.
 
 ## v0.1.5 — Release recovery and credential cache hardening
 
