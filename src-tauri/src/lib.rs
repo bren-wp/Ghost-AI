@@ -95,6 +95,32 @@ pub fn run() {
             }
         })
         .setup(|app| {
+            // Initialize app data directory
+            let app_data_dir = app
+                .path()
+                .app_data_dir()
+                .expect("FATAL: Failed to get app data directory");
+            std::fs::create_dir_all(&app_data_dir)
+                .expect("FATAL: Failed to create app data directory");
+
+            // Own the application writer lease before spawning any tasks,
+            // opening either database, or touching device-local stores.
+            // Keep it in managed state across the final shutdown sync pass.
+            let writer_lease = db::recovery::ApplicationWriterLease::acquire(&app_data_dir)
+                .map_err(|e| std::io::Error::other(format!("Cannot acquire Ghost AI application writer lease: {e}")))?;
+            db::recovery::activation::reconcile_startup(&writer_lease)
+                .map_err(|e| std::io::Error::other(format!("Ghost AI recovery reconciliation failed: {e}")))?;
+            // Run a due, provisioned streaming backup before any migrations
+            // or application writers start. A failed due backup is fatal.
+            // Create tokio runtime for async database initialization
+            let rt = tokio::runtime::Runtime::new().expect("FATAL: Failed to create tokio runtime");
+
+            rt.block_on(db::recovery::streaming_catalog::backup_before_startup(&writer_lease))
+                .map_err(|e| std::io::Error::other(format!("Ghost AI startup backup failed: {e}")))?;
+            if !app.manage(writer_lease) {
+                return Err(std::io::Error::other("Application writer lease already registered").into());
+            }
+
             // Do not strand a hidden process if the frontend cannot render.
             // The window retains the bundled dark splash in that failure case.
             if let Some(window) = app.get_webview_window("main") {
@@ -113,14 +139,6 @@ pub fn run() {
             // Debug-only UI automation endpoint (GHOST_AI_UI_AUTOMATION_PORT)
             #[cfg(debug_assertions)]
             ui_automation::start(app.handle());
-
-            // Initialize app data directory
-            let app_data_dir = app
-                .path()
-                .app_data_dir()
-                .expect("FATAL: Failed to get app data directory");
-            std::fs::create_dir_all(&app_data_dir)
-                .expect("FATAL: Failed to create app data directory");
 
             // Remembered tool approvals and the bash environment settings
             // live in their own per-device files, outside the synced database.
@@ -173,9 +191,6 @@ pub fn run() {
                 .to_str()
                 .expect("FATAL: Invalid database path")
                 .to_string();
-
-            // Create tokio runtime for async database initialization
-            let rt = tokio::runtime::Runtime::new().expect("FATAL: Failed to create tokio runtime");
 
             let db = rt.block_on(async {
                 Database::new(&db_path_str)
