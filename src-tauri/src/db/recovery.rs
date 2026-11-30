@@ -354,6 +354,105 @@ pub fn verify_chain(
     Ok(count)
 }
 
+/// A verified restore candidate is deliberately separate from the active
+/// database pair. It does not grant permission to replace either live file.
+pub struct StagedRestore {
+    directory: PathBuf,
+}
+
+impl StagedRestore {
+    pub fn directory(&self) -> &Path {
+        &self.directory
+    }
+    pub fn canonical_path(&self) -> PathBuf {
+        self.directory.join("data.db")
+    }
+    pub fn device_local_path(&self) -> PathBuf {
+        self.directory.join("data.local.db")
+    }
+}
+
+struct RestoreStage {
+    directory: PathBuf,
+    keep: bool,
+}
+
+impl Drop for RestoreStage {
+    fn drop(&mut self) {
+        if !self.keep {
+            for name in ["data.db", "data.local.db"] {
+                let _ = fs::remove_file(self.directory.join(name));
+            }
+            let _ = fs::remove_dir(&self.directory);
+        }
+    }
+}
+
+async fn check_sqlite_image(path: &Path) -> Result<()> {
+    use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+    let options = SqliteConnectOptions::new()
+        .filename(path)
+        .read_only(true)
+        .create_if_missing(false);
+    let pool = SqlitePoolOptions::new().max_connections(1).connect_with(options).await?;
+    let result = sqlx::query_scalar::<_, String>("PRAGMA integrity_check")
+        .fetch_all(&pool)
+        .await;
+    pool.close().await;
+    let rows = result?;
+    ensure!(
+        rows.len() == 1 && rows[0] == "ok",
+        "Staged SQLite recovery image failed integrity_check"
+    );
+    Ok(())
+}
+
+/// Restore staging must live in an application-private directory outside
+/// cloud sync. No active database paths are accepted. Both authenticated
+/// images are persisted and independently checked before returning.
+/// A killed process may leave plaintext staging behind: startup
+/// reconciliation and OS ACL acceptance are required before production use.
+pub async fn stage_verified_restore(
+    verified: &VerifiedGeneration,
+    staging_parent: &Path,
+) -> Result<StagedRestore> {
+    check_directory(staging_parent)?;
+    let directory = staging_parent.join(format!("restore-{}", uuid::Uuid::now_v7()));
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(&directory)?;
+    let mut guard = RestoreStage { directory, keep: false };
+    for (name, image) in [
+        ("data.db", verified.canonical()),
+        ("data.local.db", verified.device_local()),
+    ] {
+        let path = guard.directory.join(name);
+        let mut file = create_private_file(&path)?;
+        file.write_all(image)?;
+        file.sync_all()?;
+        drop(file);
+        // Verify bytes that were actually persisted, before SQLite parses
+        // them. Avoid reading arbitrarily large or extended staging files.
+        let mut file = File::open(&path)?;
+        let mut buffer = [0u8; 64 * 1024];
+        for expected in image.chunks(buffer.len()) {
+            file.read_exact(&mut buffer[..expected.len()])?;
+            ensure!(&buffer[..expected.len()] == expected, "Restore read-back mismatch");
+        }
+        ensure!(file.read(&mut buffer[..1])? == 0, "Restore file has trailing bytes");
+        drop(file);
+        check_sqlite_image(&path).await?;
+    }
+    sync_directory(&guard.directory)?;
+    sync_directory(staging_parent)?;
+    guard.keep = true;
+    Ok(StagedRestore { directory: guard.directory.clone() })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -410,6 +509,42 @@ mod tests {
         assert!(persist_generation(dir.path(), &first).is_err());
         assert_eq!(fs::read(first_path).unwrap(), b"unexpected existing bytes");
         assert_eq!(read_artifact(dir.path(), second.anchor()).unwrap(), second.sealed);
+    }
+
+    #[tokio::test]
+    async fn staged_restore_checks_both_databases_and_leaves_active_files_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let canonical = image("canonical");
+        let local = image("private local");
+        let active = dir.path().join("data.db");
+        let active_local = dir.path().join("data.local.db");
+        fs::write(&active, image("active canonical")).unwrap();
+        fs::write(&active_local, image("active local")).unwrap();
+        let before = fs::read(&active).unwrap();
+        let before_local = fs::read(&active_local).unwrap();
+
+        let prepared = seal_generation(&[7; 32], None, &canonical, &local).unwrap();
+        let verified = open_generation(&[7; 32], prepared.anchor(), &prepared.sealed).unwrap();
+        let staged = stage_verified_restore(&verified, dir.path()).await.unwrap();
+        assert_eq!(fs::read(staged.canonical_path()).unwrap(), canonical);
+        assert_eq!(fs::read(staged.device_local_path()).unwrap(), local);
+        assert_eq!(fs::read(&active).unwrap(), before);
+        assert_eq!(fs::read(&active_local).unwrap(), before_local);
+        let conn = rusqlite::Connection::open(staged.device_local_path()).unwrap();
+        let value: String = conn.query_row("SELECT value FROM evidence", [], |row| row.get(0)).unwrap();
+        assert_eq!(value, "private local");
+    }
+
+    #[tokio::test]
+    async fn staged_restore_rejects_authenticated_but_corrupt_sqlite_image() {
+        let dir = tempfile::tempdir().unwrap();
+        let canonical = image("canonical");
+        let mut broken = vec![0u8; 100];
+        broken[..16].copy_from_slice(b"SQLite format 3\0");
+        let prepared = seal_generation(&[7; 32], None, &canonical, &broken).unwrap();
+        let verified = open_generation(&[7; 32], prepared.anchor(), &prepared.sealed).unwrap();
+        assert!(stage_verified_restore(&verified, dir.path()).await.is_err());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
     #[test]
