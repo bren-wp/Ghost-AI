@@ -309,7 +309,7 @@ pub fn provision_device_authority(root: &Path) -> Result<()> {
 /// Input images must already be consistent standalone snapshots, never raw
 /// copies of an active WAL database. Caller owns quiescing both databases.
 /// This is a local-only operation and must not use the cloud sync directory.
-pub fn append_device_generation(
+fn append_device_generation(
     root: &Path,
     canonical: &[u8],
     local: &[u8],
@@ -380,12 +380,83 @@ struct RestoreStage {
 impl Drop for RestoreStage {
     fn drop(&mut self) {
         if !self.keep {
-            for name in ["data.db", "data.local.db"] {
+            for name in ["data.db", "data.local.db", "data.db-journal", "data.local.db-journal",
+                "data.db-wal", "data.local.db-wal", "data.db-shm", "data.local.db-shm"] {
                 let _ = fs::remove_file(self.directory.join(name));
             }
             let _ = fs::remove_dir(&self.directory);
         }
     }
+}
+
+fn new_private_stage(parent: &Path, prefix: &str) -> Result<RestoreStage> {
+    check_directory(parent)?;
+    let directory = fs::canonicalize(parent)?.join(format!("{prefix}-{}", uuid::Uuid::now_v7()));
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(&directory)?;
+    Ok(RestoreStage { directory, keep: false })
+}
+
+struct CapturedImages {
+    canonical: Zeroizing<Vec<u8>>,
+    local: Zeroizing<Vec<u8>>,
+}
+
+async fn capture_image(pool: &sqlx::SqlitePool, path: &Path, remaining: usize) -> Result<Zeroizing<Vec<u8>>> {
+    // Pre-create an empty, private file in the exclusive staging directory.
+    // VACUUM INTO includes committed WAL data without copying the live DB.
+    drop(create_private_file(path)?);
+    let name = path.to_str().context("Non-UTF8 recovery staging path")?;
+    sqlx::query("VACUUM INTO ?").bind(name).execute(pool).await?;
+    ensure!(fs::metadata(path)?.len() <= remaining as u64, "Recovery image exceeds size budget");
+    check_sqlite_image(path).await?;
+    let mut bytes = Zeroizing::new(Vec::new());
+    File::open(path)?.take((remaining + 1) as u64).read_to_end(&mut *bytes)?;
+    ensure!(bytes.len() <= remaining, "Recovery image exceeds size budget");
+    Ok(bytes)
+}
+
+async fn capture_pair(
+    canonical_pool: &sqlx::SqlitePool,
+    local_pool: &sqlx::SqlitePool,
+    staging_parent: &Path,
+) -> Result<CapturedImages> {
+    let guard = new_private_stage(staging_parent, "capture")?;
+    let canonical = capture_image(canonical_pool, &guard.directory.join("data.db"), MAX_IMAGE_BYTES).await?;
+    let local = capture_image(
+        local_pool, &guard.directory.join("data.local.db"), MAX_IMAGE_BYTES - canonical.len(),
+    ).await?;
+    validate_images(&canonical, &local)?;
+    Ok(CapturedImages { canonical, local })
+}
+
+/// Candidate production integration point: snapshot the actual desktop
+/// database pools, verify both copies, then commit a local encrypted
+/// generation. Caller MUST quiesce mutations to both databases and hold an
+/// exclusive interprocess recovery lock across this call. No automatic
+/// scheduler or startup caller is enabled yet.
+pub async fn capture_device_backup(
+    database: &super::Database,
+    root: &Path,
+    staging_parent: &Path,
+) -> Result<RecoveryAnchor> {
+    check_directory(root)?;
+    check_directory(staging_parent)?;
+    ensure!(
+        fs::canonicalize(root)? != fs::canonicalize(staging_parent)?,
+        "Recovery staging must be separate from the catalog"
+    );
+    let images = capture_pair(database.pool(), database.local_pool(), staging_parent).await?;
+    // Encryption, filesystem writes and keychain I/O may block.
+    let root = root.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        append_device_generation(&root, &images.canonical, &images.local)
+    }).await?
 }
 
 async fn check_sqlite_image(path: &Path) -> Result<()> {
@@ -416,16 +487,7 @@ pub async fn stage_verified_restore(
     verified: &VerifiedGeneration,
     staging_parent: &Path,
 ) -> Result<StagedRestore> {
-    check_directory(staging_parent)?;
-    let directory = staging_parent.join(format!("restore-{}", uuid::Uuid::now_v7()));
-    let mut builder = fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder.create(&directory)?;
-    let mut guard = RestoreStage { directory, keep: false };
+    let mut guard = new_private_stage(staging_parent, "restore")?;
     for (name, image) in [
         ("data.db", verified.canonical()),
         ("data.local.db", verified.device_local()),
@@ -509,6 +571,42 @@ mod tests {
         assert!(persist_generation(dir.path(), &first).is_err());
         assert_eq!(fs::read(first_path).unwrap(), b"unexpected existing bytes");
         assert_eq!(read_artifact(dir.path(), second.anchor()).unwrap(), second.sealed);
+    }
+
+    #[tokio::test]
+    async fn capture_pair_includes_committed_wal_and_keeps_device_local_separate() {
+        use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
+        let dir = tempfile::tempdir().unwrap();
+        let staging = dir.path().join("staging");
+        fs::create_dir(&staging).unwrap();
+        let canonical_path = dir.path().join("live.db");
+        let local_path = dir.path().join("local.db");
+        let open = |path: &Path| {
+            SqlitePoolOptions::new().max_connections(1).connect_with(
+                SqliteConnectOptions::new().filename(path).create_if_missing(true)
+                    .journal_mode(SqliteJournalMode::Wal)
+            )
+        };
+        let canonical = open(&canonical_path).await.unwrap();
+        let local = open(&local_path).await.unwrap();
+        for (pool, marker) in [(&canonical, "canonical"), (&local, "private local")] {
+            sqlx::query("PRAGMA wal_autocheckpoint = 0").execute(pool).await.unwrap();
+            sqlx::query("CREATE TABLE evidence (value TEXT NOT NULL)").execute(pool).await.unwrap();
+            sqlx::query("INSERT INTO evidence VALUES (?)").bind(marker).execute(pool).await.unwrap();
+        }
+        let images = capture_pair(&canonical, &local, &staging).await.unwrap();
+        assert_eq!(fs::read_dir(&staging).unwrap().count(), 0);
+        let prepared = seal_generation(&[9; 32], None, &images.canonical, &images.local).unwrap();
+        let verified = open_generation(&[9; 32], prepared.anchor(), &prepared.sealed).unwrap();
+        let restored = stage_verified_restore(&verified, &staging).await.unwrap();
+        for (path, expected) in [(restored.canonical_path(), "canonical"),
+            (restored.device_local_path(), "private local")] {
+            let conn = rusqlite::Connection::open(path).unwrap();
+            let value: String = conn.query_row("SELECT value FROM evidence", [], |row| row.get(0)).unwrap();
+            assert_eq!(value, expected);
+        }
+        canonical.close().await;
+        local.close().await;
     }
 
     #[tokio::test]
