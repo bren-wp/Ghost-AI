@@ -345,6 +345,8 @@ struct AuthorityRecord {
     streaming_anchor: Option<RecoveryAnchor>,
     #[serde(default)]
     activation: Option<[u8; 32]>,
+    #[serde(default)]
+    last_activation_receipt: Option<[u8; 32]>,
 }
 
 impl Drop for AuthorityRecord {
@@ -378,7 +380,8 @@ fn save_authority(entry: &keyring::Entry, record: &AuthorityRecord) -> Result<()
         actual.key == record.key && actual.anchor == record.anchor
             && actual.pending_restore == record.pending_restore
             && actual.streaming_anchor == record.streaming_anchor
-            && actual.activation == record.activation,
+            && actual.activation == record.activation
+            && actual.last_activation_receipt == record.last_activation_receipt,
         "Recovery authority read-back mismatch"
     );
     Ok(())
@@ -397,7 +400,7 @@ pub fn provision_device_authority(root: &Path) -> Result<()> {
     for item in fs::read_dir(&lock.root)? {
         ensure!(item?.file_name() == LOCK_NAME, "Existing catalog requires original authority");
     }
-    let mut record = AuthorityRecord { version: 1, key: [0; 32], anchor: None, pending_restore: None, streaming_anchor: None, activation: None };
+    let mut record = AuthorityRecord { version: 1, key: [0; 32], anchor: None, pending_restore: None, streaming_anchor: None, activation: None, last_activation_receipt: None };
     OsRng.try_fill_bytes(&mut record.key).map_err(|_| anyhow!("Recovery randomness unavailable"))?;
     save_authority(&entry, &record)
 }

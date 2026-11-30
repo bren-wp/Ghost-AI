@@ -108,6 +108,8 @@ pub fn run() {
             // Keep it in managed state across the final shutdown sync pass.
             let writer_lease = db::recovery::ApplicationWriterLease::acquire(&app_data_dir)
                 .map_err(|e| std::io::Error::other(format!("Cannot acquire Ghost AI application writer lease: {e}")))?;
+            db::recovery::activation::reconcile_startup(&writer_lease)
+                .map_err(|e| std::io::Error::other(format!("Ghost AI recovery reconciliation failed: {e}")))?;
             if !app.manage(writer_lease) {
                 return Err(std::io::Error::other("Application writer lease already registered").into());
             }

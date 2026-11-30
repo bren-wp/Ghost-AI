@@ -1,12 +1,10 @@
 // Ghost AI by Brendigo
-//! Offline activation planning and restart classification. An exact raw
-//! rollback copy of each closed active SQLite file is encrypted separately
-//! from the historical VACUUM snapshots. No active database replacement is
-//! enabled until the startup reconciliation and native swap protocol pass
-//! physical acceptance. Never operate on a running application's lease.
+//! Offline activation planning, Unix replacement and restart rollback.
+//! Windows stays fail-closed until native directory durability and file
+//! identity acceptance. Never operate on a running application's lease.
 
 use super::{
-    ApplicationWriterLease, RecoveryLock, RestoreIntent, TempArtifact, check_sqlite_image,
+    ApplicationWriterLease, AuthorityRecord, RecoveryLock, RestoreIntent, TempArtifact, check_sqlite_image,
     create_private_file, sync_directory,
     load_authority, open_intent, read_journal, revalidate_restore_stage,
     save_authority, stream::StreamRole, streaming_catalog::{
@@ -19,6 +17,7 @@ use std::{fs, io::{self, Read, Write}, path::{Path, PathBuf}};
 use zeroize::Zeroizing;
 
 const PLAN_LIMIT: usize = 4096;
+const CATALOG_DIR: &str = "recovery-catalog";
 const MAC_CONTEXT: &str = "Ghost AI recovery offline activation plan authentication v1";
 
 /// The immutable plan is authenticated under a domain-separated key.
@@ -176,7 +175,7 @@ pub async fn prepare_offline_activation(
 ) -> Result<()> {
     let lease = ApplicationWriterLease::acquire(app_data_dir)?;
     let lock = RecoveryLock::acquire(catalog)?;
-    ensure!(lease.data_root() != lock.root.as_path(), "Catalog must be separate from active database root");
+    require_managed_catalog(&lease, &lock)?;
     let entry = lock.entry()?;
     let mut authority = load_authority(&entry)?.context("Recovery authority unavailable")?;
     ensure!(authority.activation.is_none(), "An activation plan already exists");
@@ -223,6 +222,188 @@ pub fn inspect_offline_activation(
     Ok(Some(observe(lease.data_root(), &plan)?))
 }
 
+// Production activation is restricted to the catalog that desktop
+// startup actually checks. Arbitrary external catalogs remain read-only.
+fn require_managed_catalog(lease: &ApplicationWriterLease, lock: &RecoveryLock) -> Result<()> {
+    ensure!(lease.data_root().join(CATALOG_DIR) == lock.root,
+        "Activation requires the application-managed recovery catalog");
+    Ok(())
+}
+
+fn checked_plan(lock: &RecoveryLock, authority: &AuthorityRecord) -> Result<([u8; 32], ActivationPlan, RestoreIntent)> {
+    let digest = authority.pending_restore.context("Activation has no pending intent")?;
+    let plan_digest = authority.activation.context("No prepared activation plan")?;
+    let plan = read_plan(&lock.root, &authority.key, plan_digest)?;
+    let intent = open_intent(&authority.key, digest, &read_journal(&lock.root, digest)?)?;
+    ensure!(plan.intent_digest == digest && authority.anchor == Some(intent.rollback)
+        && intent.canonical_digest == plan.target_canonical_digest
+        && intent.local_digest == plan.target_local_digest,
+        "Activation plan differs from authenticated restore intent");
+    verify_rollback_objects(&lock.root, &authority.key, &plan)?;
+    Ok((plan_digest, plan, intent))
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+enum Outcome { Committed, RolledBack }
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Receipt {
+    version: u8,
+    plan: [u8; 32],
+    outcome: Outcome,
+}
+
+fn publish_receipt(root: &Path, key: &[u8; 32], plan: [u8; 32], outcome: Outcome) -> Result<[u8; 32]> {
+    let payload = serde_json::to_vec(&Receipt { version: 1, plan, outcome })?;
+    let mac_key = Zeroizing::new(blake3::derive_key("Ghost AI recovery activation receipt v1", key));
+    let mut bytes = blake3::keyed_hash(&mac_key, &payload).as_bytes().to_vec();
+    bytes.extend_from_slice(&payload);
+    let digest = *blake3::hash(&bytes).as_bytes();
+    let target = root.join(format!("receipt-{}.receipt", blake3::Hash::from_bytes(digest).to_hex()));
+    let path = root.join(format!(".receipt-pending-{}", uuid::Uuid::now_v7()));
+    let mut output = create_private_file(&path)?;
+    let temp = TempArtifact(path);
+    output.write_all(&bytes)?;
+    output.sync_all()?;
+    drop(output);
+    match fs::hard_link(&temp.0, &target) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e).context("Publish activation receipt"),
+    }
+    let mut readback = Vec::new();
+    open_regular(&target)?.take((PLAN_LIMIT + 1) as u64).read_to_end(&mut readback)?;
+    ensure!(readback == bytes, "Activation receipt read-back mismatch");
+    sync_directory(root)?;
+    Ok(digest)
+}
+
+fn finish(lock: &RecoveryLock, entry: &keyring::Entry, authority: &mut AuthorityRecord,
+    plan: [u8; 32], outcome: Outcome) -> Result<()> {
+    // All active-file writes and their directory flushes must precede this
+    // single keychain update. Until it commits, startup rolls back.
+    authority.last_activation_receipt = Some(publish_receipt(&lock.root, &authority.key, plan, outcome)?);
+    authority.pending_restore = None;
+    authority.activation = None;
+    save_authority(entry, authority)
+}
+
+#[cfg(unix)]
+fn replace_one(
+    data: &Path, name: &str, from: [u8; 32], to: [u8; 32],
+    write_candidate: impl FnOnce(&mut std::fs::File) -> Result<()>,
+) -> Result<()> {
+    require_no_sidecars(data)?;
+    let active = data.join(name);
+    let actual = hash_reader(open_regular(&active)?)?;
+    if actual == to { return Ok(()); }
+    ensure!(actual == from, "Active database changed before replacement");
+    let path = data.join(format!(".replacement-{}", uuid::Uuid::now_v7()));
+    let mut output = create_private_file(&path)?;
+    let temp = TempArtifact(path);
+    write_candidate(&mut output)?;
+    output.sync_all()?;
+    drop(output);
+    ensure!(hash_reader(open_regular(&temp.0)?)? == to, "Replacement candidate digest mismatch");
+    require_no_sidecars(data)?;
+    ensure!(hash_reader(open_regular(&active)?)? == from, "Active database changed during staging");
+    // Same-directory rename replaces one file atomically on Unix. The
+    // authenticated plan is retained across the two-file partial state.
+    fs::rename(&temp.0, &active)?;
+    sync_directory(data)?;
+    ensure!(hash_reader(open_regular(&active)?)? == to, "Installed database digest mismatch");
+    Ok(())
+}
+
+#[cfg(unix)]
+fn rollback_pair(catalog: &Path, data: &Path, key: &[u8; 32], plan: &ActivationPlan) -> Result<()> {
+    verify_rollback_objects(catalog, key, plan)?;
+    ensure!(observe(data, plan)? != ActivationState::Unexpected, "Unexpected active pair; refusing rollback");
+    // Reverse installation order. Every intermediate state is either
+    // target pair, canonical-installed or original pair.
+    for (name, role, original, target) in [
+        ("data.local.db", StreamRole::DeviceLocal, &plan.original_local, plan.target_local_digest),
+        ("data.db", StreamRole::Canonical, &plan.original_canonical, plan.target_canonical_digest),
+    ] {
+        replace_one(data, name, target, original.plaintext_digest,
+            |output| verify_object(catalog, key, role, original, original.length, output))?;
+    }
+    ensure!(observe(data, plan)? == ActivationState::OriginalPair, "Rollback pair verification failed");
+    sync_directory(data)
+}
+
+/// Explicit offline execution only. No UI/CLI caller is enabled yet.
+/// The application lease and catalog lock span preflight, both renames,
+/// verification and final authority publication. On error the journal
+/// remains anchored and startup reconciles the known partial state.
+#[cfg(unix)]
+pub fn execute_offline_activation(app_data_dir: &Path, catalog: &Path,
+    staging_parent: &Path, history_budget: usize) -> Result<()> {
+    let lease = ApplicationWriterLease::acquire(app_data_dir)?;
+    let lock = RecoveryLock::acquire(catalog)?;
+    require_managed_catalog(&lease, &lock)?;
+    let entry = lock.entry()?;
+    let mut authority = load_authority(&entry)?.context("Recovery authority unavailable")?;
+    let (digest, plan, intent) = checked_plan(&lock, &authority)?;
+    let staged = revalidate_restore_stage(&lock.root, &authority.key, &intent, staging_parent, history_budget)?;
+    let data = lease.data_root();
+    ensure!(observe(data, &plan)? == ActivationState::OriginalPair,
+        "Activation requires the verified original pair");
+    for (name, source, from, to) in [
+        ("data.db", staged.canonical_path(), plan.original_canonical.plaintext_digest, plan.target_canonical_digest),
+        ("data.local.db", staged.device_local_path(), plan.original_local.plaintext_digest, plan.target_local_digest),
+    ] {
+        replace_one(data, name, from, to, |output| {
+            io::copy(&mut open_regular(&source)?, output)?;
+            Ok(())
+        })?;
+    }
+    require_no_sidecars(data)?;
+    ensure!(hash_reader(open_regular(&data.join("data.db"))?)? == plan.target_canonical_digest
+        && hash_reader(open_regular(&data.join("data.local.db"))?)? == plan.target_local_digest,
+        "Installed pair differs from authenticated target");
+    sync_directory(data)?;
+    finish(&lock, &entry, &mut authority, digest, Outcome::Committed)
+}
+
+/// Called before opening either active database. No catalog means no
+/// recovery operation was activated by this build. A prepared intent
+/// without an activation plan must be resolved explicitly. Windows
+/// deliberately blocks rather than claiming unverified power-loss safety.
+pub fn reconcile_startup(lease: &ApplicationWriterLease) -> Result<()> {
+    let catalog = lease.data_root().join(CATALOG_DIR);
+    match fs::symlink_metadata(&catalog) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e).context("Inspect managed recovery catalog"),
+        Ok(_) => {}
+    }
+    let lock = RecoveryLock::acquire(&catalog)?;
+    require_managed_catalog(lease, &lock)?;
+    let entry = lock.entry()?;
+    let Some(mut authority) = load_authority(&entry)? else {
+        for item in fs::read_dir(&lock.root)? {
+            ensure!(item?.file_name() == super::LOCK_NAME, "Recovery catalog exists without its authority");
+        }
+        return Ok(());
+    };
+    if authority.activation.is_none() {
+        ensure!(authority.pending_restore.is_none(), "Unresolved restore intent requires explicit resolution");
+        return Ok(());
+    }
+    let (digest, plan, _) = checked_plan(&lock, &authority)?;
+    #[cfg(unix)]
+    {
+        rollback_pair(&lock.root, lease.data_root(), &authority.key, &plan)?;
+        finish(&lock, &entry, &mut authority, digest, Outcome::RolledBack)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (digest, plan, &mut authority);
+        bail!("Pending activation requires verified native offline recovery")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -243,6 +424,51 @@ mod tests {
         let conn = rusqlite::Connection::open(path).unwrap();
         conn.execute_batch("CREATE TABLE evidence (value TEXT NOT NULL)").unwrap();
         conn.execute("INSERT INTO evidence VALUES (?1)", [value]).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn partial_install_rolls_back_idempotently_and_unknown_data_is_preserved() {
+        let catalog = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let source = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(data.path()).unwrap();
+        image(&root.join("data.db"), "original");
+        image(&root.join("data.local.db"), "private");
+        image(&source.path().join("target.db"), "recovered");
+        image(&source.path().join("target.local.db"), "recovered local");
+        let target = fs::read(source.path().join("target.db")).unwrap();
+        let target_local = fs::read(source.path().join("target.local.db")).unwrap();
+        let original = fs::read(root.join("data.db")).unwrap();
+        let original_local = fs::read(root.join("data.local.db")).unwrap();
+        let intent = RestoreIntent {
+            version: 1, source: RecoveryAnchor { sequence: 1, digest: [1; 32] },
+            rollback: RecoveryAnchor { sequence: 2, digest: [2; 32] },
+            stage_name: format!("restore-{}", uuid::Uuid::now_v7()),
+            stage_parent_digest: [3; 32],
+            canonical_digest: *blake3::hash(&target).as_bytes(),
+            local_digest: *blake3::hash(&target_local).as_bytes(),
+        };
+        let key = [61; 32];
+        let plan = plan_from_originals(catalog.path(), &root, &key, [6; 32], &intent, u64::MAX).unwrap();
+        let install = |name, from, to, bytes: &[u8]| {
+            replace_one(&root, name, from, to, |out| { out.write_all(bytes)?; Ok(()) })
+        };
+        assert!(install("data.db", plan.original_canonical.plaintext_digest, intent.canonical_digest, b"wrong").is_err());
+        assert_eq!(fs::read(root.join("data.db")).unwrap(), original);
+        install("data.db", plan.original_canonical.plaintext_digest, intent.canonical_digest, &target).unwrap();
+        assert_eq!(observe(&root, &plan).unwrap(), ActivationState::CanonicalInstalled);
+        rollback_pair(catalog.path(), &root, &key, &plan).unwrap();
+        rollback_pair(catalog.path(), &root, &key, &plan).unwrap();
+        assert_eq!(fs::read(root.join("data.db")).unwrap(), original);
+        install("data.db", plan.original_canonical.plaintext_digest, intent.canonical_digest, &target).unwrap();
+        install("data.local.db", plan.original_local.plaintext_digest, intent.local_digest, &target_local).unwrap();
+        assert_eq!(observe(&root, &plan).unwrap(), ActivationState::TargetPair);
+        rollback_pair(catalog.path(), &root, &key, &plan).unwrap();
+        assert_eq!(fs::read(root.join("data.local.db")).unwrap(), original_local);
+        fs::write(root.join("data.db"), b"unexpected").unwrap();
+        assert!(rollback_pair(catalog.path(), &root, &key, &plan).is_err());
+        assert_eq!(fs::read(root.join("data.db")).unwrap(), b"unexpected");
     }
 
     #[test]
