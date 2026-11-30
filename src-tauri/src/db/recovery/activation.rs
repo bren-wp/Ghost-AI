@@ -17,7 +17,7 @@ use std::{fs, io::{self, Read, Write}, path::{Path, PathBuf}};
 use zeroize::Zeroizing;
 
 const PLAN_LIMIT: usize = 4096;
-const CATALOG_DIR: &str = "recovery-catalog";
+pub(super) const CATALOG_DIR: &str = "recovery-catalog";
 const MAC_CONTEXT: &str = "Ghost AI recovery offline activation plan authentication v1";
 
 /// The immutable plan is authenticated under a domain-separated key.

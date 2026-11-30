@@ -110,6 +110,13 @@ pub fn run() {
                 .map_err(|e| std::io::Error::other(format!("Cannot acquire Ghost AI application writer lease: {e}")))?;
             db::recovery::activation::reconcile_startup(&writer_lease)
                 .map_err(|e| std::io::Error::other(format!("Ghost AI recovery reconciliation failed: {e}")))?;
+            // Run a due, provisioned streaming backup before any migrations
+            // or application writers start. A failed due backup is fatal.
+            // Create tokio runtime for async database initialization
+            let rt = tokio::runtime::Runtime::new().expect("FATAL: Failed to create tokio runtime");
+
+            rt.block_on(db::recovery::streaming_catalog::backup_before_startup(&writer_lease))
+                .map_err(|e| std::io::Error::other(format!("Ghost AI startup backup failed: {e}")))?;
             if !app.manage(writer_lease) {
                 return Err(std::io::Error::other("Application writer lease already registered").into());
             }
@@ -184,9 +191,6 @@ pub fn run() {
                 .to_str()
                 .expect("FATAL: Invalid database path")
                 .to_string();
-
-            // Create tokio runtime for async database initialization
-            let rt = tokio::runtime::Runtime::new().expect("FATAL: Failed to create tokio runtime");
 
             let db = rt.block_on(async {
                 Database::new(&db_path_str)

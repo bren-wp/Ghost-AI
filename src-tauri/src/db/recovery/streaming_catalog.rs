@@ -5,7 +5,7 @@
 //! active database replacement are deliberately not enabled here.
 
 use super::{
-    RecoveryAnchor, RecoveryLock, StagedRestore, TempArtifact, check_directory,
+    ApplicationWriterLease, RecoveryAnchor, RecoveryLock, StagedRestore, TempArtifact, check_directory,
     check_sqlite_image, create_private_file, load_authority, new_private_stage,
     save_authority, stream::{self, StreamRole}, sync_directory,
 };
@@ -34,6 +34,8 @@ pub(super) struct StreamObject {
 struct Manifest {
     version: u8,
     sequence: u64,
+    #[serde(default)]
+    created_unix_secs: Option<u64>,
     parent: Option<RecoveryAnchor>,
     canonical: StreamObject,
     device_local: StreamObject,
@@ -215,7 +217,111 @@ fn append_pair(
     } else { 1 };
     let canonical = publish_object(root, key, StreamRole::Canonical, canonical, max_each)?;
     let device_local = publish_object(root, key, StreamRole::DeviceLocal, local, max_each)?;
-    publish_manifest(root, key, &Manifest { version: 1, sequence, parent, canonical, device_local })
+    let created_unix_secs = unix_now()?;
+    publish_manifest(root, key, &Manifest { version: 1, sequence, created_unix_secs: Some(created_unix_secs), parent, canonical, device_local })
+}
+
+fn unix_now() -> Result<u64> {
+    Ok(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs())
+}
+
+const STARTUP_INTERVAL_SECS: u64 = 24 * 60 * 60;
+const STARTUP_MAX_IMAGE_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+
+fn backup_due(last: Option<u64>, now: u64) -> Result<bool> {
+    let Some(last) = last else { return Ok(true); };
+    ensure!(now >= last, "System clock precedes authenticated backup timestamp");
+    Ok(now - last >= STARTUP_INTERVAL_SECS)
+}
+
+async fn capture_closed_database(source: &Path, destination: &Path, max_each: u64) -> Result<()> {
+    use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+    // Never open with create_if_missing or run application schema migrations.
+    drop(open_regular(source)?);
+    let pool = SqlitePoolOptions::new().max_connections(1).connect_with(
+        SqliteConnectOptions::new().filename(source).read_only(true).create_if_missing(false)
+    ).await?;
+    let result = capture_image(&pool, destination, max_each).await;
+    pool.close().await;
+    result
+}
+
+/// Automatic daily-at-startup database backup for an explicitly provisioned
+/// managed catalog. It runs before application initialization, so all updated
+/// desktop writers are excluded by the existing lifetime lease. Existing
+/// WAL content is included through read-only SQLite VACUUM INTO.
+/// An unavailable authority is never silently minted. Failed due backups
+/// prevent schema initialization rather than claiming success. No timer
+/// operates on live writers; this is not yet a full application scheduler.
+pub async fn backup_before_startup(lease: &ApplicationWriterLease) -> Result<Option<RecoveryAnchor>> {
+    let data = lease.data_root();
+    let catalog = data.join(super::activation::CATALOG_DIR);
+    match fs::symlink_metadata(&catalog) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).context("Inspect startup backup catalog"),
+        Ok(_) => {}
+    }
+    let lock = RecoveryLock::acquire(&catalog)?;
+    ensure!(lock.root == catalog, "Startup backup catalog identity changed");
+    let entry = lock.entry()?;
+    let Some(mut authority) = load_authority(&entry)? else {
+        for item in fs::read_dir(&lock.root)? {
+            ensure!(item?.file_name() == super::LOCK_NAME, "Existing catalog requires original authority");
+        }
+        return Ok(None);
+    };
+    ensure!(authority.pending_restore.is_none() && authority.activation.is_none(),
+        "Unresolved recovery operation blocks startup backup");
+    let last = match authority.streaming_anchor {
+        Some(head) => read_manifest(&lock.root, &authority.key, head)?.created_unix_secs,
+        None => None,
+    };
+    if !backup_due(last, unix_now()?)? {
+        return Ok(None);
+    }
+    let canonical_source = data.join("data.db");
+    let local_source = data.join("data.local.db");
+    // A genuinely fresh installation has nothing to back up.
+    let exists = |path: &Path| -> Result<bool> {
+        match fs::symlink_metadata(path) {
+            Ok(meta) => {
+                ensure!(meta.is_file() && !meta.file_type().is_symlink(), "Invalid active database path");
+                Ok(true)
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    };
+    match (exists(&canonical_source)?, exists(&local_source)?) {
+        (false, false) => return Ok(None),
+        (true, true) => {}
+        _ => anyhow::bail!("Incomplete active database pair requires explicit recovery"),
+    }
+    let stage_root = data.join("recovery-staging");
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    match builder.create(&stage_root) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e).context("Create recovery staging directory"),
+    }
+    check_directory(&stage_root)?;
+    let guard = new_private_stage(&stage_root, "capture")?;
+    let canonical = guard.directory.join("data.db");
+    let local = guard.directory.join("data.local.db");
+    capture_closed_database(&canonical_source, &canonical, STARTUP_MAX_IMAGE_BYTES).await?;
+    capture_closed_database(&local_source, &local, STARTUP_MAX_IMAGE_BYTES).await?;
+    // Deliberately keep both locks across this synchronous publication;
+    // cancellation cannot detach an uncoordinated backup worker.
+    let anchor = append_pair(&lock.root, &authority.key, authority.streaming_anchor,
+        &canonical, &local, STARTUP_MAX_IMAGE_BYTES)?;
+    authority.streaming_anchor = Some(anchor);
+    save_authority(&entry, &authority)?;
+    Ok(Some(anchor))
 }
 
 async fn capture_image(pool: &sqlx::SqlitePool, path: &Path, max_each: u64) -> Result<()> {
@@ -316,6 +422,32 @@ mod tests {
         let conn = rusqlite::Connection::open(path).unwrap();
         conn.execute_batch("CREATE TABLE evidence (value TEXT NOT NULL)").unwrap();
         conn.execute("INSERT INTO evidence VALUES (?1)", [marker]).unwrap();
+    }
+
+    #[test]
+    fn startup_backup_interval_is_anchored_and_clock_rollback_is_rejected() {
+        assert!(backup_due(None, 100).unwrap());
+        assert!(!backup_due(Some(100), 100).unwrap());
+        assert!(!backup_due(Some(100), 100 + STARTUP_INTERVAL_SECS - 1).unwrap());
+        assert!(backup_due(Some(100), 100 + STARTUP_INTERVAL_SECS).unwrap());
+        assert!(backup_due(Some(101), 100).is_err());
+    }
+
+    #[tokio::test]
+    async fn closed_database_capture_reads_committed_wal_without_schema_mutation() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("live.db");
+        let target = dir.path().join("snapshot.db");
+        let connection = rusqlite::Connection::open(&source).unwrap();
+        connection.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE evidence(value TEXT); INSERT INTO evidence VALUES ('committed'); PRAGMA user_version=9;").unwrap();
+        capture_closed_database(&source, &target, u64::MAX).await.unwrap();
+        let restored = rusqlite::Connection::open(&target).unwrap();
+        let value: String = restored.query_row("SELECT value FROM evidence", [], |row| row.get(0)).unwrap();
+        let version: i32 = restored.query_row("PRAGMA user_version", [], |row| row.get(0)).unwrap();
+        assert_eq!(value, "committed");
+        assert_eq!(version, 9);
+        let source_version: i32 = connection.query_row("PRAGMA user_version", [], |row| row.get(0)).unwrap();
+        assert_eq!(source_version, 9);
     }
 
     #[tokio::test]
