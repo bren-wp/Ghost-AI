@@ -131,7 +131,6 @@ pub async fn init_schema(pool: &SqlitePool) -> Result<()> {
 
     if current_version < 13 {
         migrate_v12_to_v13(pool).await?;
-        set_user_version(pool, 13).await?;
         tracing::info!("Migration to v13 completed");
     }
 
@@ -428,12 +427,44 @@ async fn migrate_v11_to_v12(pool: &SqlitePool) -> Result<()> {
 /// or read them, so every copy is empty; they only cost cross-device schema
 /// lockstep. Fresh installs no longer create them.
 async fn migrate_v12_to_v13(pool: &SqlitePool) -> Result<()> {
+    // All checks, DDL and the schema version marker share one transaction.
+    // Never assume a legacy table is empty just because the current app
+    // no longer uses it. Preserve unknown data and fail closed.
+    let mut tx = pool.begin().await?;
+    let version: i32 = sqlx::query_scalar("PRAGMA user_version")
+        .fetch_one(&mut *tx)
+        .await?;
+    if version != 12 {
+        anyhow::bail!("Expected schema 12 before migration, found {version}");
+    }
     for table in ["message_prompts", "message_tools"] {
-        sqlx::query(sqlx::AssertSqlSafe(format!("DROP TABLE IF EXISTS {table}")))
-            .execute(pool)
+        let exists: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?",
+        )
+        .bind(table)
+        .fetch_one(&mut *tx)
+        .await?;
+        if exists == 0 {
+            continue;
+        }
+        let populated: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT EXISTS(SELECT 1 FROM {table})"
+        )))
+        .fetch_one(&mut *tx)
+        .await?;
+        if populated != 0 {
+            tx.rollback().await?;
+            anyhow::bail!("Migration stopped: legacy table {table} contains data requiring recovery");
+        }
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP TABLE {table}")))
+            .execute(&mut *tx)
             .await?;
     }
-    tracing::info!("Dropped never-used message_prompts and message_tools tables");
+    sqlx::query("PRAGMA user_version = 13")
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    tracing::info!("Removed empty obsolete junction tables and committed schema v13");
     Ok(())
 }
 
@@ -875,6 +906,41 @@ mod tests {
         .unwrap();
         assert!(remaining.is_empty(), "left behind: {remaining:?}");
         assert_eq!(get_user_version(&pool).await.unwrap(), 13);
+    }
+
+    #[tokio::test]
+    async fn v13_preserves_populated_legacy_table_and_rolls_back_prior_drop() {
+        let pool = fresh_pool().await;
+        init_schema(&pool).await.unwrap();
+        sqlx::query("CREATE TABLE message_prompts (id TEXT PRIMARY KEY)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("CREATE TABLE message_tools (id TEXT PRIMARY KEY)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO message_tools (id) VALUES ('keep-me')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        set_user_version(&pool, 12).await.unwrap();
+
+        let error = init_schema(&pool).await.unwrap_err();
+        assert!(error.to_string().contains("message_tools"));
+        assert_eq!(get_user_version(&pool).await.unwrap(), 12);
+        let retained: String = sqlx::query_scalar("SELECT id FROM message_tools")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(retained, "keep-me");
+        // The first table was empty and its DROP preceded the rejection.
+        // Its continued existence proves transactional rollback of DDL.
+        let first_table: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM message_prompts")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(first_table, 0);
     }
 
     #[tokio::test]
