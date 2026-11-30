@@ -95,6 +95,23 @@ pub fn run() {
             }
         })
         .setup(|app| {
+            // Initialize app data directory
+            let app_data_dir = app
+                .path()
+                .app_data_dir()
+                .expect("FATAL: Failed to get app data directory");
+            std::fs::create_dir_all(&app_data_dir)
+                .expect("FATAL: Failed to create app data directory");
+
+            // Own the application writer lease before spawning any tasks,
+            // opening either database, or touching device-local stores.
+            // Keep it in managed state across the final shutdown sync pass.
+            let writer_lease = db::recovery::ApplicationWriterLease::acquire(&app_data_dir)
+                .map_err(|e| std::io::Error::other(format!("Cannot acquire Ghost AI application writer lease: {e}")))?;
+            if !app.manage(writer_lease) {
+                return Err(std::io::Error::other("Application writer lease already registered").into());
+            }
+
             // Do not strand a hidden process if the frontend cannot render.
             // The window retains the bundled dark splash in that failure case.
             if let Some(window) = app.get_webview_window("main") {
@@ -113,14 +130,6 @@ pub fn run() {
             // Debug-only UI automation endpoint (GHOST_AI_UI_AUTOMATION_PORT)
             #[cfg(debug_assertions)]
             ui_automation::start(app.handle());
-
-            // Initialize app data directory
-            let app_data_dir = app
-                .path()
-                .app_data_dir()
-                .expect("FATAL: Failed to get app data directory");
-            std::fs::create_dir_all(&app_data_dir)
-                .expect("FATAL: Failed to create app data directory");
 
             // Remembered tool approvals and the bash environment settings
             // live in their own per-device files, outside the synced database.

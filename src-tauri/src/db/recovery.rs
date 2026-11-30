@@ -46,9 +46,13 @@ struct RecoveryLock {
 
 impl RecoveryLock {
     fn acquire(root: &Path) -> Result<Self> {
+        Self::acquire_named(root, LOCK_NAME)
+    }
+
+    fn acquire_named(root: &Path, name: &'static str) -> Result<Self> {
         check_directory(root)?;
         let root = fs::canonicalize(root)?;
-        let path = root.join(LOCK_NAME);
+        let path = root.join(name);
         let mut options = OpenOptions::new();
         options.read(true).write(true).create_new(true);
         #[cfg(unix)]
@@ -88,6 +92,28 @@ impl RecoveryLock {
         // Moving a catalog requires explicit key recovery, never new minting.
         let digest = blake3::hash(self.root.as_os_str().as_encoded_bytes());
         Ok(keyring::Entry::new(SERVICE, &format!("catalog-{}", digest.to_hex()))?)
+    }
+}
+
+/// Lifetime lease for all desktop application writers (SQLx, sync side
+/// connection and background tasks). Acquired before desktop initialization,
+/// retained by Tauri managed state until shutdown. Offline recovery must
+/// acquire this exact lease before inspecting or switching active DBs.
+/// This coordinates updated desktop instances, not older binaries or
+/// arbitrary external SQLite clients.
+pub struct ApplicationWriterLease {
+    lock: RecoveryLock,
+}
+
+impl ApplicationWriterLease {
+    pub fn acquire(app_data_dir: &Path) -> Result<Self> {
+        Ok(Self {
+            lock: RecoveryLock::acquire_named(app_data_dir, ".application-writers.lock")?,
+        })
+    }
+
+    pub fn data_root(&self) -> &Path {
+        &self.lock.root
     }
 }
 
@@ -837,6 +863,19 @@ mod tests {
         connection.execute("INSERT INTO evidence VALUES (?1)", [marker]).unwrap();
         drop(connection);
         fs::read(path).unwrap()
+    }
+
+    #[test]
+    fn application_writer_lease_blocks_second_instance_but_not_catalog_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let lease = ApplicationWriterLease::acquire(dir.path()).unwrap();
+        assert_eq!(lease.data_root(), fs::canonicalize(dir.path()).unwrap());
+        assert!(ApplicationWriterLease::acquire(dir.path()).is_err());
+        let catalog_lock = RecoveryLock::acquire(dir.path()).unwrap();
+        drop(catalog_lock);
+        drop(lease);
+        assert!(ApplicationWriterLease::acquire(dir.path()).is_ok());
+        assert!(dir.path().join(".application-writers.lock").is_file());
     }
 
     #[test]
