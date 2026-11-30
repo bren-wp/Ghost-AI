@@ -1833,16 +1833,24 @@ CREATE TABLE conversations (
         let target = space.path().join("snapshot.db");
         let staging = space.path().join("staging");
         let conn = seed(&db_path, "a1", "original");
-        let crypto = SyncCrypto::from_keys([42; 32], None, true).unwrap();
+        // Publishing requires a bootstrapped wrapped content-key slot,
+        // not just a raw key imported without a slot chain.
+        let crypto = weak_crypto();
         publish_snapshot_encrypted(&conn, &target, &staging, &crypto).unwrap();
         let published = encrypted_snapshot_name(&target);
         let previous = std::fs::read(&published).unwrap();
+        sync_crypto::ArtifactHeader::parse(&previous).unwrap();
 
-        // SQLite refuses VACUUM inside a transaction. The old encrypted
-        // artifact must survive and our reserved plaintext temp must go.
+        // SQLite refuses VACUUM inside a transaction. Verify the precise
+        // failure path, not an unrelated encryption/fixture error.
         conn.execute_batch("BEGIN").unwrap();
-        assert!(publish_snapshot_encrypted(&conn, &target, &staging, &crypto).is_err());
+        let error = publish_snapshot_encrypted(&conn, &target, &staging, &crypto)
+            .expect_err("VACUUM inside an open transaction must fail");
         conn.execute_batch("ROLLBACK").unwrap();
+        assert!(
+            format!("{error:#}").contains("VACUUM INTO temp snapshot"),
+            "unexpected snapshot failure: {error:#}"
+        );
         assert_eq!(std::fs::read(&published).unwrap(), previous);
         assert_eq!(std::fs::read_dir(&staging).unwrap().count(), 0);
     }
