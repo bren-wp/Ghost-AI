@@ -1,11 +1,11 @@
 // Ghost AI by Brendigo
 //! Device-local recovery catalog foundation. Not a cloud sync artifact.
 //!
-//! The authority must be provisioned explicitly, and its caller must hold
-//! an exclusive cross-process application recovery lock before provisioning,
-//! creating a generation or staging a restore. The process mutex below is
-//! not a cross-process lock. Do not wire this into automatic startup until
-//! that lock, crash reconciliation and portable key recovery are available.
+//! The authority must be provisioned explicitly. Authority operations hold
+//! an OS file lock per private catalog, including snapshot capture. This
+//! coordinates recovery participants, not arbitrary database writers.
+//! Automatic startup remains disabled until application-wide quiescence,
+//! crash reconciliation and portable key recovery are verified.
 
 use aes_gcm::{
     Aes256Gcm, Nonce,
@@ -18,7 +18,6 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Write},
     path::{Path, PathBuf},
-    sync::Mutex,
 };
 use zeroize::{Zeroize, Zeroizing};
 
@@ -31,8 +30,64 @@ const MAX_IMAGE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_ARTIFACT_BYTES: usize =
     MAGIC.len() + NONCE_BYTES + TAG_BYTES + METADATA_BYTES + MAX_IMAGE_BYTES;
 const SERVICE: &str = "app.ghost_ai.desktop.recovery.v1";
-const ACCOUNT: &str = "device-recovery-authority";
-static AUTHORITY_LOCK: Mutex<()> = Mutex::new(());
+const LEGACY_ACCOUNT: &str = "device-recovery-authority";
+const LOCK_NAME: &str = ".recovery.lock";
+
+/// The persistent filename is never removed or truncated. The OS releases
+/// the exclusive lock when the owning handle closes, including process exit.
+/// A catalog must reside in a trusted, app-private local directory; this
+/// cooperative lock does not defend against an actor replacing that directory.
+struct RecoveryLock {
+    root: PathBuf,
+    _file: File,
+}
+
+impl RecoveryLock {
+    fn acquire(root: &Path) -> Result<Self> {
+        check_directory(root)?;
+        let root = fs::canonicalize(root)?;
+        let path = root.join(LOCK_NAME);
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = match options.open(&path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let meta = fs::symlink_metadata(&path)?;
+                ensure!(meta.is_file() && !meta.file_type().is_symlink(), "Invalid recovery lock path");
+                OpenOptions::new().read(true).write(true).open(&path)?
+            }
+            Err(e) => return Err(e).context("Open recovery lock"),
+        };
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => bail!("Another recovery operation is active"),
+            Err(std::fs::TryLockError::Error(e)) => return Err(e).context("Lock recovery catalog"),
+        }
+        let named = fs::symlink_metadata(&path)?;
+        ensure!(named.is_file() && !named.file_type().is_symlink(), "Invalid locked recovery path");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let opened = file.metadata()?;
+            ensure!(opened.dev() == named.dev() && opened.ino() == named.ino()
+                && opened.nlink() == 1, "Recovery lock identity changed");
+        }
+        Ok(Self { root, _file: file })
+    }
+
+    fn entry(&self) -> Result<keyring::Entry> {
+        // A separate authority per canonical catalog location prevents two
+        // disjoint locks from protecting the same mutable keychain entry.
+        // Moving a catalog requires explicit key recovery, never new minting.
+        let digest = blake3::hash(self.root.as_os_str().as_encoded_bytes());
+        Ok(keyring::Entry::new(SERVICE, &format!("catalog-{}", digest.to_hex()))?)
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -262,10 +317,6 @@ impl Drop for AuthorityRecord {
     }
 }
 
-fn authority_entry() -> Result<keyring::Entry> {
-    Ok(keyring::Entry::new(SERVICE, ACCOUNT)?)
-}
-
 fn load_authority(entry: &keyring::Entry) -> Result<Option<AuthorityRecord>> {
     let encoded = match entry.get_password() {
         Ok(value) => Zeroizing::new(value),
@@ -294,13 +345,17 @@ fn save_authority(entry: &keyring::Entry, record: &AuthorityRecord) -> Result<()
 
 /// Explicit provisioning only. An absent authority is never silently
 /// regenerated over an existing catalog, even if its files are corrupt.
-/// Caller must hold a cross-process exclusive lock for this catalog.
 pub fn provision_device_authority(root: &Path) -> Result<()> {
-    let _guard = AUTHORITY_LOCK.lock().map_err(|_| anyhow!("Recovery lock poisoned"))?;
-    check_directory(root)?;
-    let entry = authority_entry()?;
+    let lock = RecoveryLock::acquire(root)?;
+    let entry = lock.entry()?;
     ensure!(load_authority(&entry)?.is_none(), "Recovery authority already exists");
-    ensure!(fs::read_dir(root)?.next().is_none(), "Existing catalog requires original authority");
+    // Preserve the unreleased v1 global authority if a developer used it.
+    // It must be migrated explicitly rather than overwritten or ignored.
+    let legacy = keyring::Entry::new(SERVICE, LEGACY_ACCOUNT)?;
+    ensure!(load_authority(&legacy)?.is_none(), "Legacy recovery authority requires migration");
+    for item in fs::read_dir(&lock.root)? {
+        ensure!(item?.file_name() == LOCK_NAME, "Existing catalog requires original authority");
+    }
     let mut record = AuthorityRecord { version: 1, key: [0; 32], anchor: None };
     OsRng.try_fill_bytes(&mut record.key).map_err(|_| anyhow!("Recovery randomness unavailable"))?;
     save_authority(&entry, &record)
@@ -310,12 +365,12 @@ pub fn provision_device_authority(root: &Path) -> Result<()> {
 /// copies of an active WAL database. Caller owns quiescing both databases.
 /// This is a local-only operation and must not use the cloud sync directory.
 fn append_device_generation(
-    root: &Path,
+    lock: &RecoveryLock,
     canonical: &[u8],
     local: &[u8],
 ) -> Result<RecoveryAnchor> {
-    let _guard = AUTHORITY_LOCK.lock().map_err(|_| anyhow!("Recovery lock poisoned"))?;
-    let entry = authority_entry()?;
+    let root = &lock.root;
+    let entry = lock.entry()?;
     let mut record = load_authority(&entry)?.context("Device recovery authority not provisioned")?;
     if let Some(previous) = record.anchor {
         open_generation(&record.key, previous, &read_artifact(root, previous)?)?;
@@ -329,10 +384,10 @@ fn append_device_generation(
 }
 
 pub fn open_latest_device_generation(root: &Path) -> Result<VerifiedGeneration> {
-    let _guard = AUTHORITY_LOCK.lock().map_err(|_| anyhow!("Recovery lock poisoned"))?;
-    let record = load_authority(&authority_entry()?)?.context("Device recovery authority unavailable")?;
+    let lock = RecoveryLock::acquire(root)?;
+    let record = load_authority(&lock.entry()?)?.context("Device recovery authority unavailable")?;
     let anchor = record.anchor.context("No committed recovery generation")?;
-    open_generation(&record.key, anchor, &read_artifact(root, anchor)?)
+    open_generation(&record.key, anchor, &read_artifact(&lock.root, anchor)?)
 }
 
 /// Verify the complete predecessor chain up to the supplied bound. Never
@@ -437,9 +492,9 @@ async fn capture_pair(
 
 /// Candidate production integration point: snapshot the actual desktop
 /// database pools, verify both copies, then commit a local encrypted
-/// generation. Caller MUST quiesce mutations to both databases and hold an
-/// exclusive interprocess recovery lock across this call. No automatic
-/// scheduler or startup caller is enabled yet.
+/// generation. Caller MUST quiesce mutations to both databases. The
+/// interprocess lock is held internally across capture and publication.
+/// No automatic scheduler or startup caller is enabled yet.
 pub async fn capture_device_backup(
     database: &super::Database,
     root: &Path,
@@ -451,11 +506,12 @@ pub async fn capture_device_backup(
         fs::canonicalize(root)? != fs::canonicalize(staging_parent)?,
         "Recovery staging must be separate from the catalog"
     );
+    let lock = RecoveryLock::acquire(root)?;
     let images = capture_pair(database.pool(), database.local_pool(), staging_parent).await?;
-    // Encryption, filesystem writes and keychain I/O may block.
-    let root = root.to_path_buf();
+    // Move the owning file handle into the worker: dropping the awaiting
+    // future cannot release its lock while publication is still running.
     tokio::task::spawn_blocking(move || {
-        append_device_generation(&root, &images.canonical, &images.local)
+        append_device_generation(&lock, &images.canonical, &images.local)
     }).await?
 }
 
@@ -527,6 +583,62 @@ mod tests {
         connection.execute("INSERT INTO evidence VALUES (?1)", [marker]).unwrap();
         drop(connection);
         fs::read(path).unwrap()
+    }
+
+    #[test]
+    fn recovery_lock_excludes_other_handles_and_releases_without_unlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = RecoveryLock::acquire(dir.path()).unwrap();
+        assert!(RecoveryLock::acquire(dir.path()).is_err());
+        let path = dir.path().join(LOCK_NAME);
+        assert!(path.is_file());
+        drop(lock);
+        let second = RecoveryLock::acquire(dir.path()).unwrap();
+        assert!(path.is_file());
+        drop(second);
+        assert!(path.is_file());
+    }
+
+    // Invoked in a separate libtest process by the parent test below.
+    #[test]
+    fn recovery_lock_child() {
+        let Some(root) = std::env::var_os("GHOST_AI_TEST_RECOVERY_LOCK_ROOT") else {
+            return;
+        };
+        let acquired = RecoveryLock::acquire(Path::new(&root));
+        assert_eq!(acquired.is_ok(), std::env::var_os("GHOST_AI_TEST_LOCK_EXPECT_FREE").is_some());
+    }
+
+    #[test]
+    fn recovery_lock_blocks_a_separate_process_and_allows_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = RecoveryLock::acquire(dir.path()).unwrap();
+        let run = |free: bool| {
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command.args(["--exact", "db::recovery::tests::recovery_lock_child", "--nocapture"])
+                .env("GHOST_AI_TEST_RECOVERY_LOCK_ROOT", dir.path())
+                .env_remove("GHOST_AI_TEST_LOCK_EXPECT_FREE");
+            if free {
+                command.env("GHOST_AI_TEST_LOCK_EXPECT_FREE", "1");
+            }
+            let output = command.output().unwrap();
+            assert!(output.status.success(), "child lock test failed: {}", String::from_utf8_lossy(&output.stdout));
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"), "child test was not executed");
+        };
+        run(false);
+        drop(lock);
+        run(true);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recovery_lock_refuses_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let existing = dir.path().join("existing");
+        fs::write(&existing, b"preserve").unwrap();
+        std::os::unix::fs::symlink(&existing, dir.path().join(LOCK_NAME)).unwrap();
+        assert!(RecoveryLock::acquire(dir.path()).is_err());
+        assert_eq!(fs::read(existing).unwrap(), b"preserve");
     }
 
     #[test]
