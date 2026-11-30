@@ -272,6 +272,7 @@ pub async fn backup_before_startup(lease: &ApplicationWriterLease) -> Result<Opt
     };
     ensure!(authority.pending_restore.is_none() && authority.activation.is_none(),
         "Unresolved recovery operation blocks startup backup");
+    super::activation::mark_catalog_required(lease)?;
     let last = match authority.streaming_anchor {
         Some(head) => read_manifest(&lock.root, &authority.key, head)?.created_unix_secs,
         None => None,

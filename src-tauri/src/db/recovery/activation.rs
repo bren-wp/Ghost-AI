@@ -18,6 +18,8 @@ use zeroize::Zeroizing;
 
 const PLAN_LIMIT: usize = 4096;
 pub(super) const CATALOG_DIR: &str = "recovery-catalog";
+const REQUIRED_MARKER: &str = ".recovery-catalog-required";
+const MARKER_BYTES: &[u8] = b"Ghost AI recovery catalog required v1\n";
 const MAC_CONTEXT: &str = "Ghost AI recovery offline activation plan authentication v1";
 
 /// The immutable plan is authenticated under a domain-separated key.
@@ -179,6 +181,7 @@ pub async fn prepare_offline_activation(
     let entry = lock.entry()?;
     let mut authority = load_authority(&entry)?.context("Recovery authority unavailable")?;
     ensure!(authority.activation.is_none(), "An activation plan already exists");
+    mark_catalog_required(&lease)?;
     let digest = authority.pending_restore.context("No authenticated restore intent")?;
     let intent = open_intent(&authority.key, digest, &read_journal(&lock.root, digest)?)?;
     ensure!(authority.anchor == Some(intent.rollback), "Restore rollback anchor changed");
@@ -227,6 +230,39 @@ pub fn inspect_offline_activation(
 fn require_managed_catalog(lease: &ApplicationWriterLease, lock: &RecoveryLock) -> Result<()> {
     ensure!(lease.data_root().join(CATALOG_DIR) == lock.root,
         "Activation requires the application-managed recovery catalog");
+    Ok(())
+}
+
+// A persistent marker outside the catalog distinguishes a previously
+// provisioned managed root from a fresh installation if the catalog is
+// accidentally lost. This is not a hardware anti-rollback witness and
+// cannot defend against an actor deleting both marker and catalog.
+fn catalog_required(lease: &ApplicationWriterLease) -> Result<bool> {
+    let path = lease.data_root().join(REQUIRED_MARKER);
+    match fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+        Ok(meta) => {
+            ensure!(meta.is_file() && !meta.file_type().is_symlink(), "Invalid recovery requirement marker");
+            let mut bytes = Vec::new();
+            open_regular(&path)?.take((MARKER_BYTES.len() + 1) as u64).read_to_end(&mut bytes)?;
+            ensure!(bytes == MARKER_BYTES, "Invalid recovery requirement marker contents");
+            Ok(true)
+        }
+    }
+}
+
+pub(super) fn mark_catalog_required(lease: &ApplicationWriterLease) -> Result<()> {
+    if catalog_required(lease)? { return Ok(()); }
+    let path = lease.data_root().join(REQUIRED_MARKER);
+    // Never unlink the marker: even an interrupted creation must fail
+    // closed at subsequent startup rather than silently permitting writes.
+    let mut file = create_private_file(&path)?;
+    file.write_all(MARKER_BYTES)?;
+    file.sync_all()?;
+    drop(file);
+    sync_directory(lease.data_root())?;
+    ensure!(catalog_required(lease)?, "Recovery marker read-back failed");
     Ok(())
 }
 
@@ -346,6 +382,7 @@ pub fn execute_offline_activation(app_data_dir: &Path, catalog: &Path,
     let entry = lock.entry()?;
     let mut authority = load_authority(&entry)?.context("Recovery authority unavailable")?;
     let (digest, plan, intent) = checked_plan(&lock, &authority)?;
+    mark_catalog_required(&lease)?;
     let staged = revalidate_restore_stage(&lock.root, &authority.key, &intent, staging_parent, history_budget)?;
     let data = lease.data_root();
     ensure!(observe(data, &plan)? == ActivationState::OriginalPair,
@@ -373,8 +410,12 @@ pub fn execute_offline_activation(app_data_dir: &Path, catalog: &Path,
 /// deliberately blocks rather than claiming unverified power-loss safety.
 pub fn reconcile_startup(lease: &ApplicationWriterLease) -> Result<()> {
     let catalog = lease.data_root().join(CATALOG_DIR);
+    let required = catalog_required(lease)?;
     match fs::symlink_metadata(&catalog) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            ensure!(!required, "Required recovery catalog is missing");
+            return Ok(());
+        }
         Err(e) => return Err(e).context("Inspect managed recovery catalog"),
         Ok(_) => {}
     }
@@ -382,11 +423,13 @@ pub fn reconcile_startup(lease: &ApplicationWriterLease) -> Result<()> {
     require_managed_catalog(lease, &lock)?;
     let entry = lock.entry()?;
     let Some(mut authority) = load_authority(&entry)? else {
+        ensure!(!required, "Required recovery authority is missing");
         for item in fs::read_dir(&lock.root)? {
             ensure!(item?.file_name() == super::LOCK_NAME, "Recovery catalog exists without its authority");
         }
         return Ok(());
     };
+    mark_catalog_required(lease)?;
     if authority.activation.is_none() {
         ensure!(authority.pending_restore.is_none(), "Unresolved restore intent requires explicit resolution");
         return Ok(());
@@ -408,6 +451,21 @@ pub fn reconcile_startup(lease: &ApplicationWriterLease) -> Result<()> {
 mod tests {
     use super::*;
     use crate::db::recovery::RecoveryAnchor;
+
+    #[test]
+    fn missing_managed_catalog_is_not_treated_as_fresh_after_marking() {
+        let data = tempfile::tempdir().unwrap();
+        let lease = ApplicationWriterLease::acquire(data.path()).unwrap();
+        assert!(reconcile_startup(&lease).is_ok());
+        mark_catalog_required(&lease).unwrap();
+        mark_catalog_required(&lease).unwrap();
+        assert!(reconcile_startup(&lease).is_err());
+        let marker = lease.data_root().join(REQUIRED_MARKER);
+        assert_eq!(fs::read(&marker).unwrap(), MARKER_BYTES);
+        fs::write(&marker, b"tampered").unwrap();
+        assert!(reconcile_startup(&lease).is_err());
+        assert_eq!(fs::read(marker).unwrap(), b"tampered");
+    }
 
     #[test]
     fn classifies_original_partial_target_and_unexpected_pairs() {
