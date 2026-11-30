@@ -114,6 +114,9 @@ jobs:
       - name: Execute all production-profile Windows Rust library tests
         timeout-minutes: 40
         run: cargo test --release --manifest-path src-tauri/Cargo.toml --lib -- --nocapture --test-threads=1
+      - name: Require shared agent recovery regressions in release profile
+        timeout-minutes: 30
+        run: 'cargo test --locked --release --manifest-path vendor/agent/Cargo.toml --target-dir src-tauri/target -p ghost-ai-agent-core --lib sync::engine_tests:: -- --test-threads=1'
       - name: Package Ghost AI Windows
         shell: pwsh
         run: |
@@ -262,6 +265,9 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - name: Test all Rust library paths on Linux
         run: cargo test --manifest-path src-tauri/Cargo.toml --lib -- --test-threads=1
+      - name: Require shared agent recovery regressions in release profile
+        timeout-minutes: 30
+        run: 'cargo test --locked --manifest-path vendor/agent/Cargo.toml --target-dir src-tauri/target -p ghost-ai-agent-core --lib sync::engine_tests:: -- --test-threads=1'
       - run: python3 scripts/configure_updater.py
       - name: Build Linux
         run: pnpm tauri build --bundles appimage,deb
@@ -303,6 +309,9 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - name: Test all Rust library paths on macOS
         run: cargo test --manifest-path src-tauri/Cargo.toml --lib -- --test-threads=1
+      - name: Require shared agent recovery regressions in release profile
+        timeout-minutes: 30
+        run: 'cargo test --locked --manifest-path vendor/agent/Cargo.toml --target-dir src-tauri/target -p ghost-ai-agent-core --lib sync::engine_tests:: -- --test-threads=1'
       - run: python3 scripts/configure_updater.py
       - name: Build macOS
         run: pnpm tauri build --bundles app,dmg

@@ -16,6 +16,9 @@ use serde::{Deserialize, Serialize};
 use std::{fs, io::{self, Read, Write}, path::{Path, PathBuf}};
 use zeroize::Zeroizing;
 
+#[cfg(windows)]
+mod windows_native;
+
 const PLAN_LIMIT: usize = 4096;
 pub(super) const CATALOG_DIR: &str = "recovery-catalog";
 const REQUIRED_MARKER: &str = ".recovery-catalog-required";

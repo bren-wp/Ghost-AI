@@ -1,5 +1,17 @@
 # Ghost AI by Brendigo — release history
 
+## v0.1.6 — Recovery foundation and bounded network responses
+
+- Bound direct HTTP response bodies and reject oversized streams before processing.
+- Make the v12-to-v13 SQLite migration transactional and refuse to drop populated legacy tables.
+- Verify encrypted sync snapshots before publication, including SQLite integrity and ciphertext read-back.
+- Introduce an independent encrypted database recovery catalog, immutable authenticated manifests, OS-protected anchors and exclusive recovery leases.
+- Capture both canonical and device-local SQLite images separately, with bounded-memory streaming encryption and verified isolated restore staging.
+- Add an offline Unix replacement and rollback executor, authenticated completion receipts, and startup reconciliation before database initialization.
+- Add daily-at-startup database backup for explicitly provisioned catalogs; missing required catalogs fail closed.
+- Add a Windows NTFS native replacement candidate and isolated regression coverage. Windows live activation remains disabled pending physical durability and ACL acceptance.
+- This candidate does not yet include continuous online backup, full application file coverage, portable recovery keys or verified Windows power-loss recovery. Release publication remains subject to all mandatory exact-SHA gates.
+
 ## v0.1.5 — Release recovery and credential cache hardening
 
 - Bound the OS credential cache to 256 entries and five-minute freshness, with zeroization on eviction and a per-entry byte cap.
