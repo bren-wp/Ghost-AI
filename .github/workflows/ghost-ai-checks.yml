@@ -337,7 +337,7 @@ jobs:
         run: 'cargo test --release --manifest-path src-tauri/Cargo.toml --lib -- --nocapture --test-threads=1'
       - name: Run shared agent snapshot recovery regressions on Windows
         timeout-minutes: 30
-        run: cargo test --locked --release --manifest-path vendor/agent/Cargo.toml --target-dir src-tauri/target -p ghost-ai-agent-core --lib sync::engine_tests:: -- --test-threads=1
+        run: 'cargo test --locked --release --manifest-path vendor/agent/Cargo.toml --target-dir src-tauri/target -p ghost-ai-agent-core --lib sync::engine_tests:: -- --test-threads=1'
 
 
   native-unix:
@@ -371,7 +371,7 @@ jobs:
         run: cargo test --manifest-path src-tauri/Cargo.toml --lib -- --test-threads=1
       - name: Run shared agent snapshot recovery regressions
         timeout-minutes: 30
-        run: cargo test --locked --manifest-path vendor/agent/Cargo.toml --target-dir src-tauri/target -p ghost-ai-agent-core --lib sync::engine_tests:: -- --test-threads=1
+        run: 'cargo test --locked --manifest-path vendor/agent/Cargo.toml --target-dir src-tauri/target -p ghost-ai-agent-core --lib sync::engine_tests:: -- --test-threads=1'
       - name: Compile production native application
         run: pnpm tauri build --no-bundle
       - name: Verify native executable
