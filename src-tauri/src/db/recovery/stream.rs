@@ -39,8 +39,8 @@ fn cipher(key: &[u8; 32], salt: &[u8]) -> Result<Aes256Gcm> {
     let mut material = Zeroizing::new([0u8; 64]);
     material[..32].copy_from_slice(key);
     material[32..].copy_from_slice(salt);
-    let derived = Zeroizing::new(blake3::derive_key(KEY_CONTEXT, material.as_ref()));
-    Aes256Gcm::new_from_slice(derived.as_ref()).map_err(|_| anyhow!("Invalid recovery stream key"))
+    let derived = Zeroizing::new(blake3::derive_key(KEY_CONTEXT, &material[..]));
+    Aes256Gcm::new_from_slice(&derived[..]).map_err(|_| anyhow!("Invalid recovery stream key"))
 }
 
 fn nonce(index: u64) -> [u8; 12] {

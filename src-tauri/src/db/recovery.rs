@@ -707,6 +707,22 @@ fn source_from_history(
     bail!("Restore ancestry verification budget exceeded")
 }
 
+/// Open only a historical source reachable from the independent keychain
+/// anchor; a digest-addressed orphan is never a user-selectable backup.
+pub fn open_device_restore_source(
+    root: &Path,
+    source: RecoveryAnchor,
+    history_budget: usize,
+) -> Result<VerifiedGeneration> {
+    let lock = RecoveryLock::acquire(root)?;
+    let record = load_authority(&lock.entry()?)?.context("Device recovery authority unavailable")?;
+    let head = record.anchor.context("No committed recovery generation")?;
+    if head == source {
+        return open_generation(&record.key, head, &read_artifact(&lock.root, head)?);
+    }
+    source_from_history(&lock.root, &record.key, head, source, history_budget)
+}
+
 /// Prepare and anchor an immutable restore intent. The caller must first
 /// capture the current active databases as a distinct, newer rollback
 /// generation while application writers are quiesced. This function checks
@@ -751,6 +767,62 @@ pub fn inspect_pending_restore(root: &Path) -> Result<Option<RestoreIntent>> {
     let intent = open_intent(&record.key, digest, &read_journal(&lock.root, digest)?)?;
     ensure!(record.anchor == Some(intent.rollback), "Restore rollback anchor changed");
     Ok(Some(intent))
+}
+
+fn revalidate_restore_stage(
+    root: &Path,
+    key: &[u8; 32],
+    intent: &RestoreIntent,
+    staging_parent: &Path,
+    history_budget: usize,
+) -> Result<StagedRestore> {
+    validate_intent(intent)?;
+    check_directory(staging_parent)?;
+    let parent = fs::canonicalize(staging_parent)?;
+    ensure!(
+        blake3::hash(parent.as_os_str().as_encoded_bytes()).as_bytes()
+            == &intent.stage_parent_digest,
+        "Restore staging parent differs from anchored location"
+    );
+    let staged = StagedRestore { directory: parent.join(&intent.stage_name) };
+    let (name, parent_digest) = stage_binding(&staged)?;
+    ensure!(name == intent.stage_name && parent_digest == intent.stage_parent_digest,
+        "Restore stage identity differs from journal");
+    // source_from_history authenticates the rollback image first, then
+    // verifies each predecessor up to the exact selected source.
+    let verified = source_from_history(root, key, intent.rollback, intent.source, history_budget)?;
+    ensure!(blake3::hash(verified.canonical()).as_bytes() == &intent.canonical_digest
+        && blake3::hash(verified.device_local()).as_bytes() == &intent.local_digest,
+        "Restore journal image digests differ from authenticated generation");
+    verify_stage_file(&staged.canonical_path(), verified.canonical())?;
+    verify_stage_file(&staged.device_local_path(), verified.device_local())?;
+    for name in ["data.db-wal", "data.db-shm", "data.db-journal",
+        "data.local.db-wal", "data.local.db-shm", "data.local.db-journal"] {
+        match fs::symlink_metadata(staged.directory.join(name)) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).context("Inspect restore sidecar"),
+            Ok(_) => bail!("Unexpected restore database sidecar: {name}"),
+        }
+    }
+    Ok(staged)
+}
+
+/// Read-only restart preflight. A valid result is NOT permission to switch
+/// active files: the future activation transaction must hold the same
+/// recovery lock across revalidation, application-wide quiescence and commit.
+/// In particular, do not call this and later assume the returned paths
+/// cannot change. No journal or generation is deleted on failure.
+pub fn verify_pending_restore_stage(
+    root: &Path,
+    staging_parent: &Path,
+    history_budget: usize,
+) -> Result<Option<StagedRestore>> {
+    let lock = RecoveryLock::acquire(root)?;
+    let record = load_authority(&lock.entry()?)?.context("Device recovery authority unavailable")?;
+    let Some(digest) = record.pending_restore else { return Ok(None); };
+    let intent = open_intent(&record.key, digest, &read_journal(&lock.root, digest)?)?;
+    ensure!(record.anchor == Some(intent.rollback), "Restore rollback anchor changed");
+    Ok(Some(revalidate_restore_stage(&lock.root, &record.key, &intent, staging_parent, history_budget)?))
 }
 
 #[cfg(test)]
@@ -976,6 +1048,43 @@ mod tests {
         assert!(open_intent(&key, digest, &other_bytes).is_err());
         fs::remove_file(journal_path(dir.path(), digest)).unwrap();
         assert!(read_journal(dir.path(), digest).is_err());
+    }
+
+    #[tokio::test]
+    async fn restore_restart_preflight_refuses_missing_rollback_changed_stage_and_sidecars() {
+        let catalog = tempfile::tempdir().unwrap();
+        let staging = tempfile::tempdir().unwrap();
+        let key = [29; 32];
+        let old = image("previous");
+        let local = image("local");
+        let source = seal_generation(&key, None, &old, &local).unwrap();
+        persist_generation(catalog.path(), &source).unwrap();
+        let rollback = seal_generation(&key, Some(source.anchor()), &image("current"), &local).unwrap();
+        persist_generation(catalog.path(), &rollback).unwrap();
+        let verified = open_generation(&key, source.anchor(), &source.sealed).unwrap();
+        let stage = stage_verified_restore(&verified, staging.path()).await.unwrap();
+        let (stage_name, stage_parent_digest) = stage_binding(&stage).unwrap();
+        let intent = RestoreIntent {
+            version: 1, source: source.anchor(), rollback: rollback.anchor(),
+            stage_name, stage_parent_digest,
+            canonical_digest: *blake3::hash(&old).as_bytes(),
+            local_digest: *blake3::hash(&local).as_bytes(),
+        };
+        let preflight = || revalidate_restore_stage(catalog.path(), &key, &intent, staging.path(), 2);
+        assert!(preflight().is_ok());
+        let sidecar = stage.directory().join("data.db-wal");
+        fs::write(&sidecar, b"unexpected WAL").unwrap();
+        assert!(preflight().is_err());
+        fs::remove_file(sidecar).unwrap();
+        fs::write(stage.canonical_path(), image("modified")).unwrap();
+        assert!(preflight().is_err());
+        fs::write(stage.canonical_path(), &old).unwrap();
+        assert!(preflight().is_ok());
+        let rollback_path = generation_path(catalog.path(), rollback.anchor());
+        fs::remove_file(rollback_path).unwrap();
+        assert!(preflight().is_err());
+        assert_eq!(fs::read(stage.canonical_path()).unwrap(), old);
+        assert_eq!(fs::read(stage.device_local_path()).unwrap(), local);
     }
 
     #[test]
