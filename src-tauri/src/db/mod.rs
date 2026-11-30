@@ -13,6 +13,7 @@ mod models;
 mod prompt_history;
 mod prompts;
 mod providers;
+pub mod recovery;
 mod schema;
 mod search_results;
 mod seed;

@@ -1,0 +1,424 @@
+// Ghost AI by Brendigo
+//! Device-local recovery catalog foundation. Not a cloud sync artifact.
+//!
+//! The authority must be provisioned explicitly, and its caller must hold
+//! an exclusive cross-process application recovery lock before provisioning,
+//! creating a generation or staging a restore. The process mutex below is
+//! not a cross-process lock. Do not wire this into automatic startup until
+//! that lock, crash reconciliation and portable key recovery are available.
+
+use aes_gcm::{
+    Aes256Gcm, Nonce,
+    aead::{Aead, KeyInit, Payload},
+};
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use rand::{RngCore, rngs::OsRng};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{Read, Write},
+    path::{Path, PathBuf},
+    sync::Mutex,
+};
+use zeroize::{Zeroize, Zeroizing};
+
+const MAGIC: &[u8; 8] = b"GAIRECV1";
+const NONCE_BYTES: usize = 12;
+const TAG_BYTES: usize = 16;
+const METADATA_BYTES: usize = 8 + 32 + 8 + 8;
+/// Explicit interim memory budget, not the final streaming backup format.
+const MAX_IMAGE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_ARTIFACT_BYTES: usize =
+    MAGIC.len() + NONCE_BYTES + TAG_BYTES + METADATA_BYTES + MAX_IMAGE_BYTES;
+const SERVICE: &str = "app.ghost_ai.desktop.recovery.v1";
+const ACCOUNT: &str = "device-recovery-authority";
+static AUTHORITY_LOCK: Mutex<()> = Mutex::new(());
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecoveryAnchor {
+    pub sequence: u64,
+    pub digest: [u8; 32],
+}
+
+/// A sealed generation carries two distinct database images. Its predecessor,
+/// sequence and image lengths are authenticated by AEAD, as are both images.
+/// The external anchor additionally binds the exact ciphertext.
+pub struct PreparedGeneration {
+    anchor: RecoveryAnchor,
+    sealed: Vec<u8>,
+}
+
+impl PreparedGeneration {
+    pub fn anchor(&self) -> RecoveryAnchor {
+        self.anchor
+    }
+}
+
+pub struct VerifiedGeneration {
+    parent: Option<RecoveryAnchor>,
+    plaintext: Zeroizing<Vec<u8>>,
+    split: usize,
+}
+
+impl VerifiedGeneration {
+    pub fn parent(&self) -> Option<RecoveryAnchor> {
+        self.parent
+    }
+
+    pub fn canonical(&self) -> &[u8] {
+        &self.plaintext[METADATA_BYTES..self.split]
+    }
+
+    pub fn device_local(&self) -> &[u8] {
+        &self.plaintext[self.split..]
+    }
+}
+
+fn validate_images(canonical: &[u8], local: &[u8]) -> Result<()> {
+    for image in [canonical, local] {
+        ensure!(
+            image.len() >= 100 && image.starts_with(b"SQLite format 3\0"),
+            "Recovery input is not a SQLite image"
+        );
+    }
+    ensure!(
+        canonical.len().checked_add(local.len()).is_some_and(|n| n <= MAX_IMAGE_BYTES),
+        "Recovery generation exceeds the interim size budget"
+    );
+    Ok(())
+}
+
+pub fn seal_generation(
+    key: &[u8; 32],
+    previous: Option<RecoveryAnchor>,
+    canonical: &[u8],
+    local: &[u8],
+) -> Result<PreparedGeneration> {
+    validate_images(canonical, local)?;
+    let sequence = match previous {
+        Some(p) => {
+            ensure!(p.sequence > 0, "Invalid predecessor sequence");
+            p.sequence.checked_add(1).context("Recovery sequence exhausted")?
+        }
+        None => 1,
+    };
+    let mut plain = Zeroizing::new(Vec::with_capacity(
+        METADATA_BYTES + canonical.len() + local.len(),
+    ));
+    plain.extend_from_slice(&sequence.to_le_bytes());
+    plain.extend_from_slice(&previous.map_or([0; 32], |p| p.digest));
+    plain.extend_from_slice(&(canonical.len() as u64).to_le_bytes());
+    plain.extend_from_slice(&(local.len() as u64).to_le_bytes());
+    plain.extend_from_slice(canonical);
+    plain.extend_from_slice(local);
+    let mut nonce = [0u8; NONCE_BYTES];
+    OsRng.try_fill_bytes(&mut nonce).map_err(|_| anyhow!("Recovery randomness unavailable"))?;
+    let cipher = Aes256Gcm::new_from_slice(key).map_err(|_| anyhow!("Invalid recovery key"))?;
+    let ciphertext = cipher
+        .encrypt(Nonce::from_slice(&nonce), Payload { msg: plain.as_slice(), aad: MAGIC })
+        .map_err(|_| anyhow!("Recovery encryption failed"))?;
+    let mut sealed = Vec::with_capacity(MAGIC.len() + nonce.len() + ciphertext.len());
+    sealed.extend_from_slice(MAGIC);
+    sealed.extend_from_slice(&nonce);
+    sealed.extend_from_slice(&ciphertext);
+    let anchor = RecoveryAnchor { sequence, digest: *blake3::hash(&sealed).as_bytes() };
+    Ok(PreparedGeneration { anchor, sealed })
+}
+
+pub fn open_generation(
+    key: &[u8; 32],
+    expected: RecoveryAnchor,
+    sealed: &[u8],
+) -> Result<VerifiedGeneration> {
+    ensure!(expected.sequence > 0, "Invalid recovery anchor");
+    ensure!(
+        sealed.len() >= MAGIC.len() + NONCE_BYTES + TAG_BYTES + METADATA_BYTES
+            && sealed.len() <= MAX_ARTIFACT_BYTES
+            && sealed.starts_with(MAGIC),
+        "Invalid recovery artifact envelope"
+    );
+    ensure!(
+        blake3::hash(sealed).as_bytes() == &expected.digest,
+        "Recovery generation differs from trusted anchor"
+    );
+    let offset = MAGIC.len() + NONCE_BYTES;
+    let cipher = Aes256Gcm::new_from_slice(key).map_err(|_| anyhow!("Invalid recovery key"))?;
+    let plaintext = Zeroizing::new(
+        cipher.decrypt(
+            Nonce::from_slice(&sealed[MAGIC.len()..offset]),
+            Payload { msg: &sealed[offset..], aad: MAGIC },
+        ).map_err(|_| anyhow!("Recovery authentication failed"))?,
+    );
+    ensure!(plaintext.len() >= METADATA_BYTES, "Invalid recovery metadata");
+    let sequence = u64::from_le_bytes(plaintext[..8].try_into()?);
+    ensure!(sequence == expected.sequence, "Recovery sequence mismatch");
+    let previous_digest: [u8; 32] = plaintext[8..40].try_into()?;
+    let parent = if sequence == 1 {
+        ensure!(previous_digest == [0; 32], "Invalid genesis predecessor");
+        None
+    } else {
+        Some(RecoveryAnchor { sequence: sequence - 1, digest: previous_digest })
+    };
+    let canonical_len = usize::try_from(u64::from_le_bytes(plaintext[40..48].try_into()?))?;
+    let local_len = usize::try_from(u64::from_le_bytes(plaintext[48..56].try_into()?))?;
+    let split = METADATA_BYTES.checked_add(canonical_len).context("Invalid canonical size")?;
+    ensure!(
+        split.checked_add(local_len) == Some(plaintext.len()),
+        "Recovery image lengths do not match payload"
+    );
+    validate_images(&plaintext[METADATA_BYTES..split], &plaintext[split..])?;
+    Ok(VerifiedGeneration { parent, plaintext, split })
+}
+
+fn check_directory(root: &Path) -> Result<()> {
+    let metadata = fs::symlink_metadata(root)?;
+    ensure!(
+        metadata.is_dir() && !metadata.file_type().is_symlink(),
+        "Recovery root must be a pre-existing private directory"
+    );
+    Ok(())
+}
+
+fn generation_path(root: &Path, anchor: RecoveryAnchor) -> PathBuf {
+    root.join(format!("{}.gair", blake3::Hash::from_bytes(anchor.digest).to_hex()))
+}
+
+fn read_artifact(root: &Path, anchor: RecoveryAnchor) -> Result<Vec<u8>> {
+    check_directory(root)?;
+    let path = generation_path(root, anchor);
+    let metadata = fs::symlink_metadata(&path)?;
+    ensure!(metadata.is_file() && !metadata.file_type().is_symlink(), "Invalid recovery file");
+    let mut sealed = Vec::new();
+    File::open(path)?.take((MAX_ARTIFACT_BYTES + 1) as u64).read_to_end(&mut sealed)?;
+    ensure!(sealed.len() <= MAX_ARTIFACT_BYTES, "Recovery artifact exceeds size budget");
+    ensure!(blake3::hash(&sealed).as_bytes() == &anchor.digest, "Recovery file digest mismatch");
+    Ok(sealed)
+}
+
+fn create_private_file(path: &Path) -> Result<File> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    Ok(options.open(path)?)
+}
+
+struct TempArtifact(PathBuf);
+impl Drop for TempArtifact {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn sync_directory(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    File::open(path)?.sync_all()?;
+    // Windows directory durability needs separate native acceptance.
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+/// Publish an immutable generation before advancing the separate authority.
+/// Hard-link publication never overwrites a previous generation. A failed
+/// authority write can leave an orphan, but must never delete that artifact.
+pub fn persist_generation(root: &Path, generation: &PreparedGeneration) -> Result<()> {
+    check_directory(root)?;
+    let target = generation_path(root, generation.anchor);
+    let temp_path = root.join(format!(".pending-{}", uuid::Uuid::now_v7()));
+    let mut file = create_private_file(&temp_path)?;
+    let temp = TempArtifact(temp_path);
+    file.write_all(&generation.sealed)?;
+    file.sync_all()?;
+    drop(file);
+    match fs::hard_link(&temp.0, &target) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e).context("Publish immutable recovery generation"),
+    }
+    ensure!(
+        read_artifact(root, generation.anchor)? == generation.sealed,
+        "Persisted recovery generation does not match prepared bytes"
+    );
+    sync_directory(root)?;
+    Ok(())
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AuthorityRecord {
+    version: u8,
+    key: [u8; 32],
+    anchor: Option<RecoveryAnchor>,
+}
+
+impl Drop for AuthorityRecord {
+    fn drop(&mut self) {
+        self.key.zeroize();
+    }
+}
+
+fn authority_entry() -> Result<keyring::Entry> {
+    Ok(keyring::Entry::new(SERVICE, ACCOUNT)?)
+}
+
+fn load_authority(entry: &keyring::Entry) -> Result<Option<AuthorityRecord>> {
+    let encoded = match entry.get_password() {
+        Ok(value) => Zeroizing::new(value),
+        Err(keyring::Error::NoEntry) => return Ok(None),
+        Err(_) => bail!("Device recovery authority is unavailable"),
+    };
+    let record: AuthorityRecord = serde_json::from_str(encoded.as_str())
+        .map_err(|_| anyhow!("Invalid device recovery authority"))?;
+    ensure!(
+        record.version == 1 && record.anchor.is_none_or(|a| a.sequence > 0),
+        "Unsupported recovery authority state"
+    );
+    Ok(Some(record))
+}
+
+fn save_authority(entry: &keyring::Entry, record: &AuthorityRecord) -> Result<()> {
+    let encoded = Zeroizing::new(serde_json::to_string(record)?);
+    entry.set_password(encoded.as_str()).map_err(|_| anyhow!("Cannot persist recovery authority"))?;
+    let actual = load_authority(entry)?.context("Recovery authority missing after write")?;
+    ensure!(
+        actual.key == record.key && actual.anchor == record.anchor,
+        "Recovery authority read-back mismatch"
+    );
+    Ok(())
+}
+
+/// Explicit provisioning only. An absent authority is never silently
+/// regenerated over an existing catalog, even if its files are corrupt.
+/// Caller must hold a cross-process exclusive lock for this catalog.
+pub fn provision_device_authority(root: &Path) -> Result<()> {
+    let _guard = AUTHORITY_LOCK.lock().map_err(|_| anyhow!("Recovery lock poisoned"))?;
+    check_directory(root)?;
+    let entry = authority_entry()?;
+    ensure!(load_authority(&entry)?.is_none(), "Recovery authority already exists");
+    ensure!(fs::read_dir(root)?.next().is_none(), "Existing catalog requires original authority");
+    let mut record = AuthorityRecord { version: 1, key: [0; 32], anchor: None };
+    OsRng.try_fill_bytes(&mut record.key).map_err(|_| anyhow!("Recovery randomness unavailable"))?;
+    save_authority(&entry, &record)
+}
+
+/// Input images must already be consistent standalone snapshots, never raw
+/// copies of an active WAL database. Caller owns quiescing both databases.
+/// This is a local-only operation and must not use the cloud sync directory.
+pub fn append_device_generation(
+    root: &Path,
+    canonical: &[u8],
+    local: &[u8],
+) -> Result<RecoveryAnchor> {
+    let _guard = AUTHORITY_LOCK.lock().map_err(|_| anyhow!("Recovery lock poisoned"))?;
+    let entry = authority_entry()?;
+    let mut record = load_authority(&entry)?.context("Device recovery authority not provisioned")?;
+    if let Some(previous) = record.anchor {
+        open_generation(&record.key, previous, &read_artifact(root, previous)?)?;
+    }
+    let prepared = seal_generation(&record.key, record.anchor, canonical, local)?;
+    persist_generation(root, &prepared)?;
+    open_generation(&record.key, prepared.anchor, &read_artifact(root, prepared.anchor)?)?;
+    record.anchor = Some(prepared.anchor);
+    save_authority(&entry, &record)?;
+    Ok(prepared.anchor)
+}
+
+pub fn open_latest_device_generation(root: &Path) -> Result<VerifiedGeneration> {
+    let _guard = AUTHORITY_LOCK.lock().map_err(|_| anyhow!("Recovery lock poisoned"))?;
+    let record = load_authority(&authority_entry()?)?.context("Device recovery authority unavailable")?;
+    let anchor = record.anchor.context("No committed recovery generation")?;
+    open_generation(&record.key, anchor, &read_artifact(root, anchor)?)
+}
+
+/// Verify the complete predecessor chain up to the supplied bound. Never
+/// silently accept a truncated chain or select a generation by filename.
+pub fn verify_chain(
+    root: &Path,
+    key: &[u8; 32],
+    head: RecoveryAnchor,
+    max_generations: usize,
+) -> Result<usize> {
+    let mut next = Some(head);
+    let mut count = 0;
+    while let Some(anchor) = next {
+        ensure!(count < max_generations, "Recovery history verification budget exceeded");
+        let verified = open_generation(key, anchor, &read_artifact(root, anchor)?)?;
+        next = verified.parent();
+        count += 1;
+    }
+    Ok(count)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn image(marker: &str) -> Vec<u8> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("source.db");
+        let connection = rusqlite::Connection::open(&path).unwrap();
+        connection.execute_batch("CREATE TABLE evidence (value TEXT NOT NULL)").unwrap();
+        connection.execute("INSERT INTO evidence VALUES (?1)", [marker]).unwrap();
+        drop(connection);
+        fs::read(path).unwrap()
+    }
+
+    #[test]
+    fn encrypted_generation_keeps_database_roles_and_rejects_tampering() {
+        let canonical = image("canonical evidence");
+        let local = image("device-local evidence");
+        let key = [42; 32];
+        let first = seal_generation(&key, None, &canonical, &local).unwrap();
+        let opened = open_generation(&key, first.anchor(), &first.sealed).unwrap();
+        assert_eq!(opened.canonical(), canonical.as_slice());
+        assert_eq!(opened.device_local(), local.as_slice());
+        assert_eq!(opened.parent(), None);
+        assert!(open_generation(&[43; 32], first.anchor(), &first.sealed).is_err());
+        let mut tampered = first.sealed.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 1;
+        assert!(open_generation(&key, first.anchor(), &tampered).is_err());
+        // Recomputing a public digest cannot forge AEAD authentication.
+        let forged = RecoveryAnchor { sequence: 1, digest: *blake3::hash(&tampered).as_bytes() };
+        assert!(open_generation(&key, forged, &tampered).is_err());
+        assert!(open_generation(&key, first.anchor(), &first.sealed[..first.sealed.len() - 1]).is_err());
+    }
+
+    #[test]
+    fn catalog_rejects_rollback_missing_predecessor_and_overwrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = [11; 32];
+        let canonical = image("canonical");
+        let local = image("local");
+        let first = seal_generation(&key, None, &canonical, &local).unwrap();
+        persist_generation(dir.path(), &first).unwrap();
+        let second = seal_generation(&key, Some(first.anchor()), &canonical, &local).unwrap();
+        persist_generation(dir.path(), &second).unwrap();
+        persist_generation(dir.path(), &second).unwrap(); // idempotent retry
+        assert_eq!(verify_chain(dir.path(), &key, second.anchor(), 2).unwrap(), 2);
+        assert!(verify_chain(dir.path(), &key, second.anchor(), 1).is_err());
+        assert!(open_generation(&key, second.anchor(), &first.sealed).is_err());
+        let first_path = generation_path(dir.path(), first.anchor());
+        fs::remove_file(&first_path).unwrap();
+        assert!(verify_chain(dir.path(), &key, second.anchor(), 2).is_err());
+        fs::write(&first_path, b"unexpected existing bytes").unwrap();
+        assert!(persist_generation(dir.path(), &first).is_err());
+        assert_eq!(fs::read(first_path).unwrap(), b"unexpected existing bytes");
+        assert_eq!(read_artifact(dir.path(), second.anchor()).unwrap(), second.sealed);
+    }
+
+    #[test]
+    fn invalid_inputs_and_sequence_exhaustion_fail_closed() {
+        let local = image("local");
+        assert!(seal_generation(&[1; 32], None, b"not SQLite", &local).is_err());
+        let max = RecoveryAnchor { sequence: u64::MAX, digest: [3; 32] };
+        assert!(seal_generation(&[1; 32], Some(max), &local, &local).is_err());
+        let invalid = RecoveryAnchor { sequence: 0, digest: [3; 32] };
+        assert!(seal_generation(&[1; 32], Some(invalid), &local, &local).is_err());
+    }
+}
