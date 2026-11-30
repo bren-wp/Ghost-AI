@@ -678,37 +678,99 @@ pub fn publish_snapshot_encrypted(
     staging: &Path,
     crypto: &SyncCrypto,
 ) -> Result<()> {
+    use std::io::{Read, Write};
+
     std::fs::create_dir_all(staging)
         .with_context(|| format!("provision staging dir {}", staging.display()))?;
     let enc_target = encrypted_snapshot_name(target);
-    // Unique per publish: a fixed name lets two engines (diagnostics, a
-    // future second process) sharing a staging dir delete each other's
-    // VACUUM output mid-write — the read then races a half-written or
-    // zero-extended file and publishes garbage (real-device finding).
-    let tmp_plain = staging.join(format!("snapshot-plain-{}.tmp", uuid::Uuid::now_v7()));
-    if tmp_plain.exists() {
-        std::fs::remove_file(&tmp_plain).context("remove stale temp snapshot")?;
+
+    // Exclusively reserve temporary files. Never remove a pre-existing
+    // path that might belong to another process. Normal error paths clean
+    // up plaintext too; abrupt process termination still needs recovery.
+    let (plain, file) = SnapshotTemp::create(
+        staging.join(format!("snapshot-plain-{}.tmp", uuid::Uuid::now_v7())),
+    )?;
+    drop(file);
+    conn.execute(
+        "VACUUM INTO ?1",
+        [plain.0.to_str().context("non-UTF8 SQLite snapshot path")?],
+    )
+    .context("VACUUM INTO temp snapshot")?;
+
+    // Check the standalone SQLite image, not the live source. Its header
+    // metadata must describe precisely the snapshot being encrypted, even
+    // when a concurrent writer changes the live database after VACUUM.
+    let snapshot = Connection::open_with_flags(
+        &plain.0,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .context("open snapshot for verification")?;
+    let check: String = snapshot.query_row("PRAGMA quick_check", [], |row| row.get(0))?;
+    if check != "ok" {
+        bail!("SQLite snapshot failed quick_check");
     }
-    conn.execute("VACUUM INTO ?1", [tmp_plain.to_string_lossy().as_ref()])
-        .context("VACUUM INTO temp snapshot")?;
-    let plain_bytes = std::fs::read(&tmp_plain).context("read temp snapshot")?;
+    let version = hashed_sync_version(&snapshot)?;
+    let schema = canonical_schema_version(&snapshot);
+    drop(snapshot);
+
+    let plain_bytes = std::fs::read(&plain.0).context("read temp snapshot")?;
     let mut zst = Vec::with_capacity(plain_bytes.len() / 2);
     zstd::stream::copy_encode(&plain_bytes[..], &mut zst, 3).context("zstd compress snapshot")?;
+    drop(plain_bytes);
     let (header, salt) = crypto
-        .build_header(&hashed_sync_version(conn)?, canonical_schema_version(conn))
+        .build_header(&version, schema)
         .map_err(anyhow::Error::from)?;
     let payload = sync_crypto::encrypt_snapshot_payload(crypto.current_key(), &salt, &zst)
         .map_err(anyhow::Error::from)?;
     let artifact = sync_crypto::build_artifact(&header, &payload);
-    // Unique per publish — same rationale as the staging temp: concurrent
-    // engines in one process (or processes sharing the container) must not
-    // rename each other's temp away mid-publish.
-    let tmp_enc = enc_target.with_extension(format!("tmp-{}", uuid::Uuid::now_v7()));
-    std::fs::write(&tmp_enc, &artifact).context("write temp encrypted snapshot")?;
-    std::fs::rename(&tmp_enc, &enc_target).context("atomic rename of encrypted snapshot")?;
-    // The plaintext temp lived in app-private storage and never traveled.
-    let _ = std::fs::remove_file(&tmp_plain);
+
+    let (encrypted, mut output) = SnapshotTemp::create(
+        enc_target.with_extension(format!("tmp-{}", uuid::Uuid::now_v7())),
+    )?;
+    output.write_all(&artifact).context("write temp encrypted snapshot")?;
+    output.sync_all().context("flush encrypted snapshot")?;
+    drop(output);
+
+    // Verify actual persisted bytes before replacing the previous artifact.
+    // Read in bounded chunks rather than allocating another whole snapshot.
+    let mut input = std::fs::File::open(&encrypted.0)?;
+    let mut buffer = [0u8; 64 * 1024];
+    for expected in artifact.chunks(buffer.len()) {
+        input.read_exact(&mut buffer[..expected.len()])?;
+        if &buffer[..expected.len()] != expected {
+            bail!("Encrypted snapshot read-back mismatch");
+        }
+    }
+    if input.read(&mut buffer[..1])? != 0 {
+        bail!("Encrypted snapshot has unexpected trailing bytes");
+    }
+    drop(input);
+    std::fs::rename(&encrypted.0, &enc_target).context("atomic rename of encrypted snapshot")?;
     Ok(())
+}
+
+/// Owns an exclusively created temporary file and cleans it on ordinary
+/// success/error paths. It never owns the final published artifact.
+struct SnapshotTemp(PathBuf);
+
+impl SnapshotTemp {
+    fn create(path: PathBuf) -> Result<(Self, std::fs::File)> {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options.open(&path).context("reserve snapshot temp file")?;
+        Ok((Self(path), file))
+    }
+}
+
+impl Drop for SnapshotTemp {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 /// What the local device should do with a remote snapshot.
@@ -1762,6 +1824,36 @@ CREATE TABLE conversations (
         )
         .unwrap();
         conn
+    }
+
+    #[test]
+    fn encrypted_publish_preserves_previous_artifact_on_vacuum_failure() {
+        let space = tempfile::tempdir().unwrap();
+        let db_path = space.path().join("source.db");
+        let target = space.path().join("snapshot.db");
+        let staging = space.path().join("staging");
+        let conn = seed(&db_path, "a1", "original");
+        let crypto = SyncCrypto::from_keys([42; 32], None, true).unwrap();
+        publish_snapshot_encrypted(&conn, &target, &staging, &crypto).unwrap();
+        let published = encrypted_snapshot_name(&target);
+        let previous = std::fs::read(&published).unwrap();
+
+        // SQLite refuses VACUUM inside a transaction. The old encrypted
+        // artifact must survive and our reserved plaintext temp must go.
+        conn.execute_batch("BEGIN").unwrap();
+        assert!(publish_snapshot_encrypted(&conn, &target, &staging, &crypto).is_err());
+        conn.execute_batch("ROLLBACK").unwrap();
+        assert_eq!(std::fs::read(&published).unwrap(), previous);
+        assert_eq!(std::fs::read_dir(&staging).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn snapshot_temp_does_not_remove_existing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("already-owned");
+        std::fs::write(&path, b"preserve").unwrap();
+        assert!(SnapshotTemp::create(path.clone()).is_err());
+        assert_eq!(std::fs::read(path).unwrap(), b"preserve");
     }
 
     fn dir(_tag: &str) -> tempfile::TempDir {
