@@ -8,6 +8,7 @@
 //! crash reconciliation and portable key recovery are verified.
 
 pub mod stream;
+pub mod streaming_catalog;
 
 use aes_gcm::{
     Aes256Gcm, Nonce,
@@ -339,6 +340,8 @@ struct AuthorityRecord {
     anchor: Option<RecoveryAnchor>,
     #[serde(default)]
     pending_restore: Option<[u8; 32]>,
+    #[serde(default)]
+    streaming_anchor: Option<RecoveryAnchor>,
 }
 
 impl Drop for AuthorityRecord {
@@ -356,7 +359,8 @@ fn load_authority(entry: &keyring::Entry) -> Result<Option<AuthorityRecord>> {
     let record: AuthorityRecord = serde_json::from_str(encoded.as_str())
         .map_err(|_| anyhow!("Invalid device recovery authority"))?;
     ensure!(
-        record.version == 1 && record.anchor.is_none_or(|a| a.sequence > 0),
+        record.version == 1 && record.anchor.is_none_or(|a| a.sequence > 0)
+            && record.streaming_anchor.is_none_or(|a| a.sequence > 0),
         "Unsupported recovery authority state"
     );
     Ok(Some(record))
@@ -368,7 +372,8 @@ fn save_authority(entry: &keyring::Entry, record: &AuthorityRecord) -> Result<()
     let actual = load_authority(entry)?.context("Recovery authority missing after write")?;
     ensure!(
         actual.key == record.key && actual.anchor == record.anchor
-            && actual.pending_restore == record.pending_restore,
+            && actual.pending_restore == record.pending_restore
+            && actual.streaming_anchor == record.streaming_anchor,
         "Recovery authority read-back mismatch"
     );
     Ok(())
@@ -387,7 +392,7 @@ pub fn provision_device_authority(root: &Path) -> Result<()> {
     for item in fs::read_dir(&lock.root)? {
         ensure!(item?.file_name() == LOCK_NAME, "Existing catalog requires original authority");
     }
-    let mut record = AuthorityRecord { version: 1, key: [0; 32], anchor: None, pending_restore: None };
+    let mut record = AuthorityRecord { version: 1, key: [0; 32], anchor: None, pending_restore: None, streaming_anchor: None };
     OsRng.try_fill_bytes(&mut record.key).map_err(|_| anyhow!("Recovery randomness unavailable"))?;
     save_authority(&entry, &record)
 }
