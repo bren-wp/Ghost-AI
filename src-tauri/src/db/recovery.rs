@@ -7,6 +7,8 @@
 //! Automatic startup remains disabled until application-wide quiescence,
 //! crash reconciliation and portable key recovery are verified.
 
+pub mod stream;
+
 use aes_gcm::{
     Aes256Gcm, Nonce,
     aead::{Aead, KeyInit, Payload},
