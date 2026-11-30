@@ -309,6 +309,8 @@ struct AuthorityRecord {
     version: u8,
     key: [u8; 32],
     anchor: Option<RecoveryAnchor>,
+    #[serde(default)]
+    pending_restore: Option<[u8; 32]>,
 }
 
 impl Drop for AuthorityRecord {
@@ -337,7 +339,8 @@ fn save_authority(entry: &keyring::Entry, record: &AuthorityRecord) -> Result<()
     entry.set_password(encoded.as_str()).map_err(|_| anyhow!("Cannot persist recovery authority"))?;
     let actual = load_authority(entry)?.context("Recovery authority missing after write")?;
     ensure!(
-        actual.key == record.key && actual.anchor == record.anchor,
+        actual.key == record.key && actual.anchor == record.anchor
+            && actual.pending_restore == record.pending_restore,
         "Recovery authority read-back mismatch"
     );
     Ok(())
@@ -356,7 +359,7 @@ pub fn provision_device_authority(root: &Path) -> Result<()> {
     for item in fs::read_dir(&lock.root)? {
         ensure!(item?.file_name() == LOCK_NAME, "Existing catalog requires original authority");
     }
-    let mut record = AuthorityRecord { version: 1, key: [0; 32], anchor: None };
+    let mut record = AuthorityRecord { version: 1, key: [0; 32], anchor: None, pending_restore: None };
     OsRng.try_fill_bytes(&mut record.key).map_err(|_| anyhow!("Recovery randomness unavailable"))?;
     save_authority(&entry, &record)
 }
@@ -372,6 +375,7 @@ fn append_device_generation(
     let root = &lock.root;
     let entry = lock.entry()?;
     let mut record = load_authority(&entry)?.context("Device recovery authority not provisioned")?;
+    ensure!(record.pending_restore.is_none(), "Unresolved restore journal blocks new backup generations");
     if let Some(previous) = record.anchor {
         open_generation(&record.key, previous, &read_artifact(root, previous)?)?;
     }
@@ -571,6 +575,182 @@ pub async fn stage_verified_restore(
     Ok(StagedRestore { directory: guard.directory.clone() })
 }
 
+// The journal is independently authenticated and anchored in the OS
+// authority. It is an intent record only: no code below changes active DBs.
+const MAX_JOURNAL_BYTES: usize = 4096;
+const JOURNAL_MAC_CONTEXT: &str = "Ghost AI recovery restore intent authentication v1";
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RestoreIntent {
+    version: u8,
+    pub source: RecoveryAnchor,
+    pub rollback: RecoveryAnchor,
+    stage_name: String,
+    stage_parent_digest: [u8; 32],
+    canonical_digest: [u8; 32],
+    local_digest: [u8; 32],
+}
+
+fn journal_path(root: &Path, digest: [u8; 32]) -> PathBuf {
+    root.join(format!("restore-{}.journal", blake3::Hash::from_bytes(digest).to_hex()))
+}
+
+fn validate_intent(intent: &RestoreIntent) -> Result<()> {
+    ensure!(intent.version == 1, "Unsupported restore intent version");
+    ensure!(
+        intent.source.sequence > 0 && intent.source.sequence < intent.rollback.sequence,
+        "Restore requires a newer independent rollback generation"
+    );
+    let id = intent.stage_name.strip_prefix("restore-").context("Invalid restore stage name")?;
+    let parsed = uuid::Uuid::parse_str(id)?;
+    ensure!(parsed.to_string() == id, "Noncanonical restore stage name");
+    Ok(())
+}
+
+fn seal_intent(key: &[u8; 32], intent: &RestoreIntent) -> Result<Vec<u8>> {
+    validate_intent(intent)?;
+    let data = serde_json::to_vec(intent)?;
+    let mac_key = Zeroizing::new(blake3::derive_key(JOURNAL_MAC_CONTEXT, key));
+    let mac = blake3::keyed_hash(&mac_key, &data);
+    let mut bytes = mac.as_bytes().to_vec();
+    bytes.extend_from_slice(&data);
+    ensure!(bytes.len() <= MAX_JOURNAL_BYTES, "Restore journal too large");
+    Ok(bytes)
+}
+
+fn open_intent(key: &[u8; 32], expected: [u8; 32], bytes: &[u8]) -> Result<RestoreIntent> {
+    ensure!(bytes.len() > 32 && bytes.len() <= MAX_JOURNAL_BYTES, "Invalid restore journal size");
+    ensure!(blake3::hash(bytes).as_bytes() == &expected, "Restore journal anchor mismatch");
+    let mac_key = Zeroizing::new(blake3::derive_key(JOURNAL_MAC_CONTEXT, key));
+    let mac = blake3::keyed_hash(&mac_key, &bytes[32..]);
+    let stored = blake3::Hash::from_bytes(bytes[..32].try_into()?);
+    ensure!(mac == stored, "Restore journal authentication failed");
+    let intent = serde_json::from_slice(&bytes[32..])?;
+    validate_intent(&intent)?;
+    Ok(intent)
+}
+
+fn read_journal(root: &Path, digest: [u8; 32]) -> Result<Vec<u8>> {
+    let path = journal_path(root, digest);
+    let meta = fs::symlink_metadata(&path)?;
+    ensure!(meta.is_file() && !meta.file_type().is_symlink(), "Invalid journal path");
+    let mut bytes = Vec::new();
+    File::open(path)?.take((MAX_JOURNAL_BYTES + 1) as u64).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() <= MAX_JOURNAL_BYTES, "Restore journal exceeds size bound");
+    Ok(bytes)
+}
+
+fn persist_intent(root: &Path, key: &[u8; 32], intent: &RestoreIntent) -> Result<[u8; 32]> {
+    let bytes = seal_intent(key, intent)?;
+    let digest = *blake3::hash(&bytes).as_bytes();
+    let temp_path = root.join(format!(".journal-pending-{}", uuid::Uuid::now_v7()));
+    let mut file = create_private_file(&temp_path)?;
+    let temp = TempArtifact(temp_path);
+    file.write_all(&bytes)?;
+    file.sync_all()?;
+    drop(file);
+    match fs::hard_link(&temp.0, journal_path(root, digest)) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e).context("Publish restore journal"),
+    }
+    let stored = read_journal(root, digest)?;
+    ensure!(open_intent(key, digest, &stored)? == *intent, "Restore journal read-back mismatch");
+    sync_directory(root)?;
+    Ok(digest)
+}
+
+fn stage_binding(staged: &StagedRestore) -> Result<(String, [u8; 32])> {
+    check_directory(&staged.directory)?;
+    let path = fs::canonicalize(&staged.directory)?;
+    let name = path.file_name().and_then(|v| v.to_str()).context("Invalid stage name")?;
+    let parent = path.parent().context("Restore stage has no parent")?;
+    Ok((name.to_owned(), *blake3::hash(parent.as_os_str().as_encoded_bytes()).as_bytes()))
+}
+
+fn verify_stage_file(path: &Path, expected: &[u8]) -> Result<()> {
+    let meta = fs::symlink_metadata(path)?;
+    ensure!(meta.is_file() && !meta.file_type().is_symlink(), "Invalid staged database file");
+    ensure!(meta.len() == expected.len() as u64, "Staged database size mismatch");
+    let mut input = File::open(path)?;
+    let mut buffer = [0u8; 64 * 1024];
+    for chunk in expected.chunks(buffer.len()) {
+        input.read_exact(&mut buffer[..chunk.len()])?;
+        ensure!(&buffer[..chunk.len()] == chunk, "Staged database differs from authenticated source");
+    }
+    ensure!(input.read(&mut buffer[..1])? == 0, "Staged database has trailing bytes");
+    Ok(())
+}
+
+/// Verify ancestry from the independent latest rollback anchor. An unrelated
+/// but correctly encrypted orphan is not eligible as a restore source.
+fn source_from_history(
+    root: &Path,
+    key: &[u8; 32],
+    head: RecoveryAnchor,
+    source: RecoveryAnchor,
+    budget: usize,
+) -> Result<VerifiedGeneration> {
+    ensure!(source.sequence < head.sequence, "Restore source must precede rollback generation");
+    let mut next = Some(head);
+    for _ in 0..budget {
+        let anchor = next.context("Restore source is not in recovery history")?;
+        let verified = open_generation(key, anchor, &read_artifact(root, anchor)?)?;
+        if anchor == source {
+            return Ok(verified);
+        }
+        next = verified.parent();
+    }
+    bail!("Restore ancestry verification budget exceeded")
+}
+
+/// Prepare and anchor an immutable restore intent. The caller must first
+/// capture the current active databases as a distinct, newer rollback
+/// generation while application writers are quiesced. This function checks
+/// ancestry and the stage bytes; it does not attest that quiescence occurred.
+/// No active database paths are accepted, and no active files are replaced.
+pub fn prepare_restore_intent(
+    root: &Path,
+    source: RecoveryAnchor,
+    staged: &StagedRestore,
+    history_budget: usize,
+) -> Result<RestoreIntent> {
+    let lock = RecoveryLock::acquire(root)?;
+    let entry = lock.entry()?;
+    let mut record = load_authority(&entry)?.context("Device recovery authority unavailable")?;
+    ensure!(record.pending_restore.is_none(), "An unresolved restore intent already exists");
+    let rollback = record.anchor.context("No independent rollback generation")?;
+    let verified = source_from_history(&lock.root, &record.key, rollback, source, history_budget)?;
+    let (stage_name, stage_parent_digest) = stage_binding(staged)?;
+    verify_stage_file(&staged.canonical_path(), verified.canonical())?;
+    verify_stage_file(&staged.device_local_path(), verified.device_local())?;
+    let intent = RestoreIntent {
+        version: 1,
+        source,
+        rollback,
+        stage_name,
+        stage_parent_digest,
+        canonical_digest: *blake3::hash(verified.canonical()).as_bytes(),
+        local_digest: *blake3::hash(verified.device_local()).as_bytes(),
+    };
+    let digest = persist_intent(&lock.root, &record.key, &intent)?;
+    record.pending_restore = Some(digest);
+    save_authority(&entry, &record)?;
+    Ok(intent)
+}
+
+/// Read-only startup/reconciliation building block. A missing, tampered or
+/// replayed journal fails closed; no automatic cleanup or commit is allowed.
+pub fn inspect_pending_restore(root: &Path) -> Result<Option<RestoreIntent>> {
+    let lock = RecoveryLock::acquire(root)?;
+    let record = load_authority(&lock.entry()?)?.context("Device recovery authority unavailable")?;
+    let Some(digest) = record.pending_restore else { return Ok(None); };
+    let intent = open_intent(&record.key, digest, &read_journal(&lock.root, digest)?)?;
+    ensure!(record.anchor == Some(intent.rollback), "Restore rollback anchor changed");
+    Ok(Some(intent))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -755,6 +935,57 @@ mod tests {
         let verified = open_generation(&[7; 32], prepared.anchor(), &prepared.sealed).unwrap();
         assert!(stage_verified_restore(&verified, dir.path()).await.is_err());
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn restore_intent_rejects_replay_tampering_and_unrelated_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = [19; 32];
+        let canonical = image("previous");
+        let local = image("local");
+        let source = seal_generation(&key, None, &canonical, &local).unwrap();
+        persist_generation(dir.path(), &source).unwrap();
+        let rollback = seal_generation(&key, Some(source.anchor()), &image("current"), &local).unwrap();
+        persist_generation(dir.path(), &rollback).unwrap();
+        let verified = source_from_history(dir.path(), &key, rollback.anchor(), source.anchor(), 2).unwrap();
+        assert_eq!(verified.canonical(), canonical);
+        assert!(source_from_history(dir.path(), &key, rollback.anchor(), source.anchor(), 1).is_err());
+        let orphan = seal_generation(&key, None, &image("orphan"), &local).unwrap();
+        persist_generation(dir.path(), &orphan).unwrap();
+        assert!(source_from_history(dir.path(), &key, rollback.anchor(), orphan.anchor(), 3).is_err());
+
+        let intent = RestoreIntent {
+            version: 1, source: source.anchor(), rollback: rollback.anchor(),
+            stage_name: format!("restore-{}", uuid::Uuid::now_v7()),
+            stage_parent_digest: [1; 32], canonical_digest: [2; 32], local_digest: [3; 32],
+        };
+        let digest = persist_intent(dir.path(), &key, &intent).unwrap();
+        let bytes = read_journal(dir.path(), digest).unwrap();
+        assert_eq!(open_intent(&key, digest, &bytes).unwrap(), intent);
+        assert!(open_intent(&[20; 32], digest, &bytes).is_err());
+        let mut tampered = bytes.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 1;
+        assert!(open_intent(&key, digest, &tampered).is_err());
+        assert!(open_intent(&key, *blake3::hash(&tampered).as_bytes(), &tampered).is_err());
+        let mut other = intent.clone();
+        other.stage_name = format!("restore-{}", uuid::Uuid::now_v7());
+        let other_bytes = seal_intent(&key, &other).unwrap();
+        assert!(open_intent(&key, digest, &other_bytes).is_err());
+        fs::remove_file(journal_path(dir.path(), digest)).unwrap();
+        assert!(read_journal(dir.path(), digest).is_err());
+    }
+
+    #[test]
+    fn staged_file_verification_rejects_substitution_and_trailing_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data.db");
+        fs::write(&path, b"expected").unwrap();
+        verify_stage_file(&path, b"expected").unwrap();
+        fs::write(&path, b"replaced").unwrap();
+        assert!(verify_stage_file(&path, b"expected").is_err());
+        fs::write(&path, b"expected extra").unwrap();
+        assert!(verify_stage_file(&path, b"expected").is_err());
     }
 
     #[test]
