@@ -344,7 +344,7 @@ struct AuthorityRecord {
     #[serde(default)]
     streaming_anchor: Option<RecoveryAnchor>,
     #[serde(default)]
-    activation: Option<activation::ActivationPlan>,
+    activation: Option<[u8; 32]>,
 }
 
 impl Drop for AuthorityRecord {
@@ -364,7 +364,7 @@ fn load_authority(entry: &keyring::Entry) -> Result<Option<AuthorityRecord>> {
     ensure!(
         record.version == 1 && record.anchor.is_none_or(|a| a.sequence > 0)
             && record.streaming_anchor.is_none_or(|a| a.sequence > 0)
-            && record.activation.as_ref().is_none_or(|a| record.pending_restore == Some(a.intent_digest())),
+            && (record.activation.is_none() || record.pending_restore.is_some()),
         "Unsupported recovery authority state"
     );
     Ok(Some(record))

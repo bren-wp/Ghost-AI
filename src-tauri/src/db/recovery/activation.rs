@@ -6,7 +6,8 @@
 //! physical acceptance. Never operate on a running application's lease.
 
 use super::{
-    ApplicationWriterLease, RecoveryLock, RestoreIntent, check_sqlite_image,
+    ApplicationWriterLease, RecoveryLock, RestoreIntent, TempArtifact, check_sqlite_image,
+    create_private_file, sync_directory,
     load_authority, open_intent, read_journal, revalidate_restore_stage,
     save_authority, stream::StreamRole, streaming_catalog::{
         StreamObject, hash_reader, open_regular, publish_object, verify_object,
@@ -14,14 +15,19 @@ use super::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
-use std::{fs, io, path::Path};
+use std::{fs, io::{self, Read, Write}, path::{Path, PathBuf}};
+use zeroize::Zeroizing;
 
-/// The plan is stored in the separate OS recovery authority, together with
-/// the authenticated pending intent digest. Original ciphertext objects
+const PLAN_LIMIT: usize = 4096;
+const MAC_CONTEXT: &str = "Ghost AI recovery offline activation plan authentication v1";
+
+/// The immutable plan is authenticated under a domain-separated key.
+/// Only its digest is stored in the independent OS recovery authority,
+/// avoiding platform credential size limits. Original ciphertext objects
 /// are immutable and can never be overwritten by preparing a new plan.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct ActivationPlan {
+struct ActivationPlan {
     version: u8,
     intent_digest: [u8; 32],
     data_root_digest: [u8; 32],
@@ -31,10 +37,55 @@ pub(super) struct ActivationPlan {
     target_local_digest: [u8; 32],
 }
 
-impl ActivationPlan {
-    pub(super) fn intent_digest(&self) -> [u8; 32] {
-        self.intent_digest
+fn plan_path(root: &Path, digest: [u8; 32]) -> PathBuf {
+    root.join(format!("activation-{}.plan", blake3::Hash::from_bytes(digest).to_hex()))
+}
+
+fn seal_plan(key: &[u8; 32], plan: &ActivationPlan) -> Result<Vec<u8>> {
+    ensure!(plan.version == 1, "Unsupported activation plan version");
+    let payload = serde_json::to_vec(plan)?;
+    let mac_key = Zeroizing::new(blake3::derive_key(MAC_CONTEXT, key));
+    let mut bytes = blake3::keyed_hash(&mac_key, &payload).as_bytes().to_vec();
+    bytes.extend_from_slice(&payload);
+    ensure!(bytes.len() <= PLAN_LIMIT, "Activation plan exceeds size policy");
+    Ok(bytes)
+}
+
+fn open_plan(key: &[u8; 32], digest: [u8; 32], bytes: &[u8]) -> Result<ActivationPlan> {
+    ensure!(bytes.len() > 32 && bytes.len() <= PLAN_LIMIT, "Invalid activation plan size");
+    ensure!(blake3::hash(bytes).as_bytes() == &digest, "Activation plan anchor mismatch");
+    let mac_key = Zeroizing::new(blake3::derive_key(MAC_CONTEXT, key));
+    let stored = blake3::Hash::from_bytes(bytes[..32].try_into()?);
+    ensure!(blake3::keyed_hash(&mac_key, &bytes[32..]) == stored, "Activation plan authentication failed");
+    let plan: ActivationPlan = serde_json::from_slice(&bytes[32..])?;
+    ensure!(plan.version == 1, "Unsupported activation plan version");
+    Ok(plan)
+}
+
+fn read_plan(root: &Path, key: &[u8; 32], digest: [u8; 32]) -> Result<ActivationPlan> {
+    let mut bytes = Vec::new();
+    open_regular(&plan_path(root, digest))?
+        .take((PLAN_LIMIT + 1) as u64).read_to_end(&mut bytes)?;
+    open_plan(key, digest, &bytes)
+}
+
+fn publish_plan(root: &Path, key: &[u8; 32], plan: &ActivationPlan) -> Result<[u8; 32]> {
+    let bytes = seal_plan(key, plan)?;
+    let digest = *blake3::hash(&bytes).as_bytes();
+    let pending = root.join(format!(".activation-pending-{}", uuid::Uuid::now_v7()));
+    let mut output = create_private_file(&pending)?;
+    let temp = TempArtifact(pending);
+    output.write_all(&bytes)?;
+    output.sync_all()?;
+    drop(output);
+    match fs::hard_link(&temp.0, plan_path(root, digest)) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e).context("Publish immutable activation plan"),
     }
+    ensure!(&read_plan(root, key, digest)? == plan, "Activation plan read-back mismatch");
+    sync_directory(root)?;
+    Ok(digest)
 }
 
 /// Observed on-disk state, derived from content hashes rather than a
@@ -144,7 +195,8 @@ pub async fn prepare_offline_activation(
     }
     require_no_sidecars(data)?;
     let plan = plan_from_originals(&lock.root, data, &authority.key, digest, &intent, max_each)?;
-    authority.activation = Some(plan);
+    let plan_digest = publish_plan(&lock.root, &authority.key, &plan)?;
+    authority.activation = Some(plan_digest);
     save_authority(&entry, &authority)?;
     Ok(())
 }
@@ -158,7 +210,8 @@ pub fn inspect_offline_activation(
     let lease = ApplicationWriterLease::acquire(app_data_dir)?;
     let lock = RecoveryLock::acquire(catalog)?;
     let authority = load_authority(&lock.entry()?)?.context("Recovery authority unavailable")?;
-    let Some(plan) = authority.activation.as_ref() else { return Ok(None); };
+    let Some(plan_digest) = authority.activation else { return Ok(None); };
+    let plan = read_plan(&lock.root, &authority.key, plan_digest)?;
     let digest = authority.pending_restore.context("Activation has no pending intent")?;
     ensure!(plan.intent_digest == digest, "Activation intent anchor mismatch");
     let intent = open_intent(&authority.key, digest, &read_journal(&lock.root, digest)?)?;
@@ -166,8 +219,8 @@ pub fn inspect_offline_activation(
         && intent.canonical_digest == plan.target_canonical_digest
         && intent.local_digest == plan.target_local_digest,
         "Activation plan differs from authenticated restore intent");
-    verify_rollback_objects(&lock.root, &authority.key, plan)?;
-    Ok(Some(observe(lease.data_root(), plan)?))
+    verify_rollback_objects(&lock.root, &authority.key, &plan)?;
+    Ok(Some(observe(lease.data_root(), &plan)?))
 }
 
 #[cfg(test)]
@@ -213,6 +266,15 @@ mod tests {
         let plan = plan_from_originals(catalog.path(), &root, &key, [6; 32], &intent, u64::MAX).unwrap();
         assert_eq!(observe(&root, &plan).unwrap(), ActivationState::OriginalPair);
         verify_rollback_objects(catalog.path(), &key, &plan).unwrap();
+        let digest = publish_plan(catalog.path(), &key, &plan).unwrap();
+        assert_eq!(read_plan(catalog.path(), &key, digest).unwrap(), plan);
+        assert!(read_plan(catalog.path(), &[56; 32], digest).is_err());
+        let plan_file = plan_path(catalog.path(), digest);
+        let mut tampered = fs::read(&plan_file).unwrap();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 1;
+        assert!(open_plan(&key, digest, &tampered).is_err());
+        assert!(open_plan(&key, *blake3::hash(&tampered).as_bytes(), &tampered).is_err());
         assert_eq!(fs::read(&canonical).unwrap(), before);
         assert_eq!(fs::read(&local).unwrap(), before_local);
         let wal = data.path().join("data.db-wal");
