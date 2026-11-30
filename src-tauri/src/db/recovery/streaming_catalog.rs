@@ -23,10 +23,10 @@ const MAC_CONTEXT: &str = "Ghost AI recovery streaming manifest authentication v
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct StreamObject {
-    length: u64,
-    ciphertext_digest: [u8; 32],
-    plaintext_digest: [u8; 32],
+pub(super) struct StreamObject {
+    pub(super) length: u64,
+    pub(super) ciphertext_digest: [u8; 32],
+    pub(super) plaintext_digest: [u8; 32],
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -82,13 +82,13 @@ fn manifest_path(root: &Path, digest: [u8; 32]) -> PathBuf {
     root.join(format!("{}.gaim", blake3::Hash::from_bytes(digest).to_hex()))
 }
 
-fn open_regular(path: &Path) -> Result<File> {
+pub(super) fn open_regular(path: &Path) -> Result<File> {
     let meta = fs::symlink_metadata(path)?;
     ensure!(meta.is_file() && !meta.file_type().is_symlink(), "Invalid streaming catalog file");
     Ok(File::open(path)?)
 }
 
-fn hash_reader(mut reader: impl Read) -> Result<[u8; 32]> {
+pub(super) fn hash_reader(mut reader: impl Read) -> Result<[u8; 32]> {
     let mut hasher = blake3::Hasher::new();
     let mut buffer = Zeroizing::new(vec![0u8; 64 * 1024]);
     loop {
@@ -128,7 +128,7 @@ impl<W: Write> Write for HashWriter<W> {
     }
 }
 
-fn verify_object(
+pub(super) fn verify_object(
     root: &Path, key: &[u8; 32], role: StreamRole, object: &StreamObject,
     max_output: u64, output: impl Write,
 ) -> Result<()> {
@@ -146,7 +146,7 @@ fn verify_object(
     Ok(())
 }
 
-fn publish_object(
+pub(super) fn publish_object(
     root: &Path, key: &[u8; 32], role: StreamRole, source: &Path,
     max_output: u64,
 ) -> Result<StreamObject> {
